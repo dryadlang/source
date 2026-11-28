@@ -35,19 +35,34 @@ import {
     Buffer_Len,
     Buffer_Slice
 } from "@std/buffers/buffer";
-import { NetworkException } from "@std/core/exceptions";
+import { NetworkException, ArgumentException } from "@std/core/exceptions";
+import { IHttpTransport } from "@std/net/http/http_transport";
 
 function _HttpClient_isStream(value) {
     return value != null && __runtime_value_kind(value) == "instance";
 }
 
 class HttpClient {
-    constructor() {
+    // `transport` is any IHttpTransport; null (the default) sends over a TCP
+    // or TLS connection to the URL's host.
+    constructor(transport = null) {
         this._lastError = null;
+        this._transport = transport;
     }
 
     send(request) {
+        if (this._transport != null) {
+            let result = _HttpClient_sendThrough(this._transport, request);
+            if (__runtime_value_kind(result) == "string") {
+                this._lastError = result;
+            }
+            return result;
+        }
         let parsed = Http_ParseUrl(request.url);
+        if (__runtime_value_kind(parsed) == "string") {
+            this._lastError = parsed;
+            return parsed;
+        }
         let scheme = __runtime_object_get(parsed, "scheme");
         if (scheme == null) {
             this._lastError = parsed;
@@ -144,8 +159,30 @@ class HttpClient {
     }
 }
 
-function HttpClient_Create() {
-    return new HttpClient();
+// Sends through a user transport, checking the contract and the result.
+function _HttpClient_sendThrough(transport, request) {
+    if (!(transport instanceof IHttpTransport)) {
+        return ArgumentException("transport must implement IHttpTransport");
+    }
+    let result = transport.send(request);
+    let kind = __runtime_value_kind(result);
+    if (kind == "string" || result instanceof HttpResponse) {
+        return result;
+    }
+    return NetworkException("transport returned neither an HttpResponse nor an error");
+}
+
+// The default transport, as an IHttpTransport of its own: a TCP or TLS
+// connection per request. Useful to wrap (logging, retries) or delegate to.
+class SocketHttpTransport implements IHttpTransport {
+    send(request) {
+        return new HttpClient().send(request);
+    }
+}
+
+// A client; `transport` (optional) is any IHttpTransport.
+function HttpClient_Create(transport = null) {
+    return new HttpClient(transport);
 }
 
 // Deprecated pre-convention names, kept so existing code keeps working.

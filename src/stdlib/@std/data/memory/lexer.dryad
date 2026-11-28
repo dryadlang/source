@@ -1,0 +1,194 @@
+// @std/data/memory/lexer.dryad
+// Tokens of the memory provider's SQL dialect. Internal.
+//
+// Token kinds: "word" (identifier or keyword; `upper` holds the upper-case
+// form), "number" (value is an integer or float), "string" ('...' with ''
+// escapes), "param" (?), "op" (punctuation and operators), "end".
+// Positions are byte offsets into the statement; errors report them 1-based.
+
+import { Text_ToUpperAscii, Text_ParseInt, Text_ParseFloat } from "@std/text";
+
+class _MemSqlToken {
+    constructor(kind, text, value, start, stop) {
+        this.kind = kind;
+        this.text = text;
+        this.value = value;
+        this.start = start;
+        this.stop = stop;
+        this.upper = "";
+    }
+}
+
+function _MemSql_Error(position, message) {
+    return "SQL error at position " + __int_to_string(position + 1) + ": " + message;
+}
+
+function _MemSql_IsDigit(c) {
+    return c >= 48 && c <= 57;
+}
+
+function _MemSql_IsWordStart(c) {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c >= 128;
+}
+
+function _MemSql_IsWordPart(c) {
+    return _MemSql_IsWordStart(c) || _MemSql_IsDigit(c);
+}
+
+// Reads a '...' or "..." literal starting at `i` (the opening quote).
+// Returns [text, stop, error]; a doubled quote stands for one.
+function _MemSql_ReadQuoted(bytes, n, i, quote) {
+    let text = "";
+    let start = i + 1;
+    let j = i + 1;
+    while (j < n) {
+        if (__buffer_get(bytes, j) == quote) {
+            if (j + 1 < n && __buffer_get(bytes, j + 1) == quote) {
+                text = text + __bytes_to_string(bytes, start, j + 1 - start);
+                j = j + 2;
+                start = j;
+            } else {
+                text = text + __bytes_to_string(bytes, start, j - start);
+                return [text, j + 1, null];
+            }
+        } else {
+            j = j + 1;
+        }
+    }
+    return ["", n, _MemSql_Error(i, "unterminated quoted text")];
+}
+
+// Reads a number starting at `i`. Returns [token, error].
+function _MemSql_ReadNumber(bytes, n, i) {
+    let j = i;
+    while (j < n && _MemSql_IsDigit(__buffer_get(bytes, j))) {
+        j = j + 1;
+    }
+    let isFloat = false;
+    if (j < n && __buffer_get(bytes, j) == 46) {
+        isFloat = true;
+        j = j + 1;
+        while (j < n && _MemSql_IsDigit(__buffer_get(bytes, j))) {
+            j = j + 1;
+        }
+    }
+    if (j < n && _MemSql_IsWordStart(__buffer_get(bytes, j))) {
+        return [null, _MemSql_Error(i, "invalid number")];
+    }
+    let text = __bytes_to_string(bytes, i, j - i);
+    let parsed = null;
+    if (isFloat) {
+        parsed = Text_ParseFloat(text);
+    } else {
+        parsed = Text_ParseInt(text, 10);
+    }
+    if (parsed[1] != null) {
+        return [null, _MemSql_Error(i, "invalid number " + text)];
+    }
+    return [new _MemSqlToken("number", text, parsed[0], i, j), null];
+}
+
+// Two-byte operators, then one-byte ones.
+let _MemSql_Ops2 = ["<=", ">=", "<>", "!="];
+let _MemSql_Ops1 = "(),*=<>+-/;.";
+
+function _MemSql_ReadOp(bytes, n, i) {
+    if (i + 1 < n) {
+        let two = __bytes_to_string(bytes, i, 2);
+        let k = 0;
+        while (k < __runtime_array_length(_MemSql_Ops2)) {
+            if (_MemSql_Ops2[k] == two) {
+                return new _MemSqlToken("op", two, null, i, i + 2);
+            }
+            k = k + 1;
+        }
+    }
+    let c = __buffer_get(bytes, i);
+    let ops = __alloc_bytes(__string_length(_MemSql_Ops1) + 1);
+    __string_to_bytes(_MemSql_Ops1, ops, 0);
+    let found = false;
+    let k = 0;
+    while (k < __string_length(_MemSql_Ops1)) {
+        if (__buffer_get(ops, k) == c) {
+            found = true;
+        }
+        k = k + 1;
+    }
+    __free_bytes(ops);
+    if (!found) {
+        return null;
+    }
+    return new _MemSqlToken("op", __bytes_to_string(bytes, i, 1), null, i, i + 1);
+}
+
+// The tokens of `sql`, ending with an "end" token. Returns [tokens, error].
+function _MemSql_Tokenize(sql) {
+    let n = __string_length(sql);
+    let bytes = __alloc_bytes(n + 1);
+    __string_to_bytes(sql, bytes, 0);
+    let tokens = [];
+    let err = null;
+    let i = 0;
+    while (i < n && err == null) {
+        let c = __buffer_get(bytes, i);
+        if (c == 32 || c == 9 || c == 10 || c == 13) {
+            i = i + 1;
+        } else if (c == 45 && i + 1 < n && __buffer_get(bytes, i + 1) == 45) {
+            while (i < n && __buffer_get(bytes, i) != 10) {
+                i = i + 1;
+            }
+        } else if (_MemSql_IsWordStart(c)) {
+            let j = i + 1;
+            while (j < n && _MemSql_IsWordPart(__buffer_get(bytes, j))) {
+                j = j + 1;
+            }
+            let word = new _MemSqlToken("word", __bytes_to_string(bytes, i, j - i), null, i, j);
+            word.upper = Text_ToUpperAscii(word.text)[0];
+            __runtime_array_push(tokens, word);
+            i = j;
+        } else if (c == 34) {
+            // "quoted identifier": a word that is never a keyword.
+            let quoted = _MemSql_ReadQuoted(bytes, n, i, 34);
+            err = quoted[2];
+            if (err == null) {
+                if (quoted[0] == "") {
+                    err = _MemSql_Error(i, "empty quoted identifier");
+                } else {
+                    __runtime_array_push(tokens, new _MemSqlToken("word", quoted[0], null, i, quoted[1]));
+                }
+            }
+            i = quoted[1];
+        } else if (c == 39) {
+            let quoted = _MemSql_ReadQuoted(bytes, n, i, 39);
+            err = quoted[2];
+            if (err == null) {
+                __runtime_array_push(tokens, new _MemSqlToken("string", quoted[0], quoted[0], i, quoted[1]));
+            }
+            i = quoted[1];
+        } else if (_MemSql_IsDigit(c)) {
+            let number = _MemSql_ReadNumber(bytes, n, i);
+            err = number[1];
+            if (err == null) {
+                __runtime_array_push(tokens, number[0]);
+                i = number[0].stop;
+            }
+        } else if (c == 63) {
+            __runtime_array_push(tokens, new _MemSqlToken("param", "?", null, i, i + 1));
+            i = i + 1;
+        } else {
+            let op = _MemSql_ReadOp(bytes, n, i);
+            if (op == null) {
+                err = _MemSql_Error(i, "unexpected character '" + __bytes_to_string(bytes, i, 1) + "'");
+            } else {
+                __runtime_array_push(tokens, op);
+                i = op.stop;
+            }
+        }
+    }
+    __free_bytes(bytes);
+    if (err != null) {
+        return [null, err];
+    }
+    __runtime_array_push(tokens, new _MemSqlToken("end", "end of statement", null, n, n));
+    return [tokens, null];
+}

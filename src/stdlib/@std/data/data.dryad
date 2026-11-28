@@ -1,0 +1,24 @@
+// @std/data/data.dryad
+// Barrel: import { Data_Open, Data_Query, IDataSession, ... } from "@std/data".
+
+import { IDataDriver, IDataSession, IRowCursor, IDataTransaction } from "@std/data/contracts";
+import { ArrayRowCursor } from "@std/data/row_cursor";
+import { Sql_QuoteString, Sql_Literal, Sql_Bind } from "@std/data/sql_text";
+import {
+    Data_RegisterDriver,
+    Data_Drivers,
+    Data_Open,
+    Data_Execute,
+    Data_ReadAll,
+    Data_Query,
+    Data_Scalar,
+    Data_Transaction
+} from "@std/data/data_access";
+import {
+    MemoryDataDriver,
+    MemoryDataSession,
+    MemoryDataTransaction,
+    MemoryData_Drop
+} from "@std/data/memory/driver";
+import { MemoryDatabase } from "@std/data/memory/engine";
+import { DataConformance_Run } from "@std/data/conformance";

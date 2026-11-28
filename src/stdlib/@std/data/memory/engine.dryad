@@ -1,0 +1,861 @@
+// @std/data/memory/engine.dryad
+// Executes parsed statements against a MemoryDatabase. Internal.
+//
+// Rows are arrays (one value per column) and are never modified in place:
+// UPDATE builds new arrays, so a transaction snapshot only copies the row
+// lists. Each statement is atomic: it checks every row before changing any.
+
+import { Core_Compare } from "@std/core/ordering";
+
+class _MemTable {
+    constructor(text, columns) {
+        this.text = text;
+        this.columns = columns;
+        this.positions = __runtime_create_object();
+        this.primary = 0 - 1;
+        this.rows = [];
+        this.keys = __runtime_create_object();
+        let i = 0;
+        while (i < __runtime_array_length(columns)) {
+            __runtime_object_set(this.positions, columns[i].name, i);
+            if (columns[i].primary) {
+                this.primary = i;
+            }
+            i = i + 1;
+        }
+    }
+
+    // A copy whose row list and key index can change independently.
+    clone() {
+        let copy = new _MemTable(this.text, this.columns);
+        let i = 0;
+        while (i < __runtime_array_length(this.rows)) {
+            __runtime_array_push(copy.rows, this.rows[i]);
+            i = i + 1;
+        }
+        let keys = __runtime_object_keys(this.keys);
+        i = 0;
+        while (i < __runtime_array_length(keys)) {
+            __runtime_object_set(copy.keys, keys[i], __runtime_object_get(this.keys, keys[i]));
+            i = i + 1;
+        }
+        return copy;
+    }
+}
+
+// The databases of the memory provider: tables by lower-case name.
+class MemoryDatabase {
+    constructor() {
+        this.tables = __runtime_create_object();
+    }
+
+    // A copy of every table (for a transaction to roll back to).
+    snapshot() {
+        let copy = __runtime_create_object();
+        let names = __runtime_object_keys(this.tables);
+        let i = 0;
+        while (i < __runtime_array_length(names)) {
+            let table = __runtime_object_get(this.tables, names[i]);
+            if (table != null) {
+                __runtime_object_set(copy, names[i], table.clone());
+            }
+            i = i + 1;
+        }
+        return copy;
+    }
+
+    restore(snapshot) {
+        this.tables = snapshot;
+        return null;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Values
+// ---------------------------------------------------------------------------
+
+function _MemSql_IsValueKind(kind) {
+    return kind == "null" || kind == "integer" || kind == "float" || kind == "string" || kind == "boolean";
+}
+
+// A value for an error message: 42, 'text', NULL, TRUE.
+function _MemSql_Show(value) {
+    let kind = __runtime_value_kind(value);
+    if (kind == "integer") {
+        return __int_to_string(value);
+    }
+    if (kind == "string") {
+        return "'" + value + "'";
+    }
+    if (kind == "null") {
+        return "NULL";
+    }
+    if (kind == "boolean") {
+        if (value) {
+            return "TRUE";
+        }
+        return "FALSE";
+    }
+    return kind;
+}
+
+// The value to store in `column`. Returns [value, error].
+function _MemSql_Coerce(table, column, value) {
+    let kind = __runtime_value_kind(value);
+    if (kind == "null") {
+        if (column.notNull || column.primary) {
+            return [null, "Column '" + column.text + "' of table '" + table.text + "' cannot be NULL"];
+        }
+        return [null, null];
+    }
+    if (column.type == "INTEGER" && kind == "integer") {
+        return [value, null];
+    }
+    if (column.type == "REAL" && kind == "float") {
+        return [value, null];
+    }
+    if (column.type == "REAL" && kind == "integer") {
+        return [__int_to_float(value), null];
+    }
+    if (column.type == "TEXT" && kind == "string") {
+        return [value, null];
+    }
+    if (column.type == "BOOLEAN" && kind == "boolean") {
+        return [value, null];
+    }
+    return [null, "Column '" + column.text + "' expects " + column.type + ", got " + kind];
+}
+
+// The key-index entry for a primary key value.
+function _MemSql_KeyOf(value) {
+    if (__runtime_value_kind(value) == "integer") {
+        return "i" + __int_to_string(value);
+    }
+    return "s" + value;
+}
+
+// Rebuilds `table.keys` from `rows`. Returns an error for a duplicate key
+// (and leaves the table as it was), or null.
+function _MemSql_IndexRows(table, rows) {
+    if (table.primary < 0) {
+        return null;
+    }
+    let keys = __runtime_create_object();
+    let i = 0;
+    while (i < __runtime_array_length(rows)) {
+        let value = rows[i][table.primary];
+        let key = _MemSql_KeyOf(value);
+        if (__runtime_object_get(keys, key) != null) {
+            return _MemSql_DuplicateKey(table, value);
+        }
+        __runtime_object_set(keys, key, true);
+        i = i + 1;
+    }
+    table.keys = keys;
+    return null;
+}
+
+function _MemSql_DuplicateKey(table, value) {
+    return "Duplicate primary key " + _MemSql_Show(value) + " in table '" + table.text + "'";
+}
+
+// ---------------------------------------------------------------------------
+// Expressions
+// ---------------------------------------------------------------------------
+
+// Errors for column references that `table` (null: none) does not have.
+// `aliases` (or null) are select-list names an ORDER BY may also use.
+function _MemSql_CheckColumns(node, table, aliases) {
+    if (node == null) {
+        return null;
+    }
+    if (node.kind == "column") {
+        if (aliases != null && __runtime_object_get(aliases, node.name) != null) {
+            return null;
+        }
+        if (table == null || __runtime_object_get(table.positions, node.name) == null) {
+            return "Unknown column '" + node.text + "'";
+        }
+        return null;
+    }
+    let err = _MemSql_CheckColumns(node.a, table, null);
+    if (err == null) {
+        err = _MemSql_CheckColumns(node.b, table, null);
+    }
+    return err;
+}
+
+function _MemSql_IsNumber(kind) {
+    return kind == "integer" || kind == "float";
+}
+
+// `node` evaluated for one row. `row` may be null when there is no table.
+// Returns [value, error].
+function _MemSql_Eval(node, table, row, params) {
+    let kind = node.kind;
+    if (kind == "literal") {
+        return [node.value, null];
+    }
+    if (kind == "param") {
+        return [params[node.index], null];
+    }
+    if (kind == "column") {
+        return [row[__runtime_object_get(table.positions, node.name)], null];
+    }
+    if (kind == "group") {
+        return _MemSql_Eval(node.a, table, row, params);
+    }
+    if (kind == "isnull") {
+        let inner = _MemSql_Eval(node.a, table, row, params);
+        if (inner[1] != null) {
+            return inner;
+        }
+        let isNull = __runtime_value_kind(inner[0]) == "null";
+        return [isNull != node.negate, null];
+    }
+    if (kind == "unary") {
+        return _MemSql_EvalUnary(node, table, row, params);
+    }
+    return _MemSql_EvalBinary(node, table, row, params);
+}
+
+function _MemSql_EvalUnary(node, table, row, params) {
+    let inner = _MemSql_Eval(node.a, table, row, params);
+    if (inner[1] != null) {
+        return inner;
+    }
+    let value = inner[0];
+    let kind = __runtime_value_kind(value);
+    if (kind == "null") {
+        return [null, null];
+    }
+    if (node.op == "NOT") {
+        if (kind != "boolean") {
+            return [null, "NOT needs a boolean, got " + kind];
+        }
+        return [!value, null];
+    }
+    if (!_MemSql_IsNumber(kind)) {
+        return [null, "Cannot negate a " + kind];
+    }
+    return [0 - value, null];
+}
+
+// AND / OR with SQL's three values: TRUE, FALSE and NULL (unknown).
+function _MemSql_EvalLogic(node, table, row, params) {
+    let left = _MemSql_Eval(node.a, table, row, params);
+    if (left[1] != null) {
+        return left;
+    }
+    let lk = __runtime_value_kind(left[0]);
+    if (lk != "boolean" && lk != "null") {
+        return [null, node.op + " needs booleans, got " + lk];
+    }
+    let decisive = node.op == "OR";
+    if (lk == "boolean" && left[0] == decisive) {
+        return [decisive, null];
+    }
+    let right = _MemSql_Eval(node.b, table, row, params);
+    if (right[1] != null) {
+        return right;
+    }
+    let rk = __runtime_value_kind(right[0]);
+    if (rk != "boolean" && rk != "null") {
+        return [null, node.op + " needs booleans, got " + rk];
+    }
+    if (rk == "boolean" && right[0] == decisive) {
+        return [decisive, null];
+    }
+    if (lk == "null" || rk == "null") {
+        return [null, null];
+    }
+    return [!decisive, null];
+}
+
+function _MemSql_EvalBinary(node, table, row, params) {
+    let op = node.op;
+    if (op == "AND" || op == "OR") {
+        return _MemSql_EvalLogic(node, table, row, params);
+    }
+    let left = _MemSql_Eval(node.a, table, row, params);
+    if (left[1] != null) {
+        return left;
+    }
+    let right = _MemSql_Eval(node.b, table, row, params);
+    if (right[1] != null) {
+        return right;
+    }
+    let a = left[0];
+    let b = right[0];
+    let ak = __runtime_value_kind(a);
+    let bk = __runtime_value_kind(b);
+    if (ak == "null" || bk == "null") {
+        return [null, null];
+    }
+    if (op == "+" || op == "-" || op == "*" || op == "/") {
+        if (!_MemSql_IsNumber(ak) || !_MemSql_IsNumber(bk)) {
+            return [null, "Cannot apply " + op + " to " + ak + " and " + bk];
+        }
+        if (op == "+") {
+            return [a + b, null];
+        }
+        if (op == "-") {
+            return [a - b, null];
+        }
+        if (op == "*") {
+            return [a * b, null];
+        }
+        if (b == 0 || b == 0.0) {
+            return [null, "Division by zero"];
+        }
+        return [a / b, null];
+    }
+    let compared = Core_Compare(a, b);
+    if (compared[1] != null) {
+        return [null, compared[1]];
+    }
+    let order = compared[0];
+    if (op == "=") {
+        return [order == 0, null];
+    }
+    if (op == "<>") {
+        return [order != 0, null];
+    }
+    if (op == "<") {
+        return [order < 0, null];
+    }
+    if (op == "<=") {
+        return [order <= 0, null];
+    }
+    if (op == ">") {
+        return [order > 0, null];
+    }
+    return [order >= 0, null];
+}
+
+// Whether `row` passes `where` (null: every row). Returns [bool, error].
+function _MemSql_Matches(where, table, row, params) {
+    if (where == null) {
+        return [true, null];
+    }
+    let result = _MemSql_Eval(where, table, row, params);
+    if (result[1] != null) {
+        return result;
+    }
+    let kind = __runtime_value_kind(result[0]);
+    if (kind == "null") {
+        return [false, null];
+    }
+    if (kind != "boolean") {
+        return [false, "WHERE needs a boolean, got " + kind];
+    }
+    return result;
+}
+
+// ---------------------------------------------------------------------------
+// Statements
+// ---------------------------------------------------------------------------
+
+function _MemSql_Table(db, node) {
+    let table = __runtime_object_get(db.tables, node.table);
+    if (table == null) {
+        return [null, "Unknown table '" + node.text + "'"];
+    }
+    return [table, null];
+}
+
+function _MemSql_Create(db, node) {
+    if (__runtime_object_get(db.tables, node.table) != null) {
+        if (node.ifNotExists) {
+            return [0, null];
+        }
+        return [0, "Table '" + node.text + "' already exists"];
+    }
+    let seen = __runtime_create_object();
+    let primaries = 0;
+    let i = 0;
+    while (i < __runtime_array_length(node.columns)) {
+        let column = node.columns[i];
+        if (__runtime_object_get(seen, column.name) != null) {
+            return [0, "Column '" + column.text + "' is declared twice"];
+        }
+        __runtime_object_set(seen, column.name, true);
+        if (column.primary) {
+            primaries = primaries + 1;
+            if (column.type != "INTEGER" && column.type != "TEXT") {
+                return [0, "PRIMARY KEY column '" + column.text + "' must be INTEGER or TEXT"];
+            }
+        }
+        i = i + 1;
+    }
+    if (primaries > 1) {
+        return [0, "Only one PRIMARY KEY column is allowed"];
+    }
+    __runtime_object_set(db.tables, node.table, new _MemTable(node.text, node.columns));
+    return [0, null];
+}
+
+function _MemSql_Drop(db, node) {
+    if (__runtime_object_get(db.tables, node.table) == null) {
+        if (node.ifExists) {
+            return [0, null];
+        }
+        return [0, "Unknown table '" + node.text + "'"];
+    }
+    __runtime_object_set(db.tables, node.table, null);
+    return [0, null];
+}
+
+function _MemSql_Insert(db, node, params) {
+    let found = _MemSql_Table(db, node);
+    if (found[1] != null) {
+        return found;
+    }
+    let table = found[0];
+    let width = __runtime_array_length(table.columns);
+    // targets[i]: the table position of the i-th value.
+    let targets = [];
+    if (node.columns == null) {
+        let i = 0;
+        while (i < width) {
+            __runtime_array_push(targets, i);
+            i = i + 1;
+        }
+    } else {
+        let given = __runtime_create_object();
+        let i = 0;
+        while (i < __runtime_array_length(node.columns)) {
+            let position = __runtime_object_get(table.positions, node.columns[i][0]);
+            if (position == null) {
+                return [0, "Unknown column '" + node.columns[i][1] + "'"];
+            }
+            if (__runtime_object_get(given, node.columns[i][0]) != null) {
+                return [0, "Column '" + node.columns[i][1] + "' is given twice"];
+            }
+            __runtime_object_set(given, node.columns[i][0], true);
+            __runtime_array_push(targets, position);
+            i = i + 1;
+        }
+    }
+    let fresh = [];
+    let batch = __runtime_create_object();
+    let r = 0;
+    while (r < __runtime_array_length(node.rows)) {
+        let values = node.rows[r];
+        if (__runtime_array_length(values) != __runtime_array_length(targets)) {
+            return [0, "INSERT has " + __int_to_string(__runtime_array_length(targets)) + " columns but " + __int_to_string(__runtime_array_length(values)) + " values"];
+        }
+        let row = [];
+        let c = 0;
+        while (c < width) {
+            __runtime_array_push(row, null);
+            c = c + 1;
+        }
+        let v = 0;
+        while (v < __runtime_array_length(values)) {
+            let err = _MemSql_CheckColumns(values[v], null, null);
+            if (err != null) {
+                return [0, err];
+            }
+            let value = _MemSql_Eval(values[v], null, null, params);
+            if (value[1] != null) {
+                return [0, value[1]];
+            }
+            row[targets[v]] = value[0];
+            v = v + 1;
+        }
+        c = 0;
+        while (c < width) {
+            let stored = _MemSql_Coerce(table, table.columns[c], row[c]);
+            if (stored[1] != null) {
+                return [0, stored[1]];
+            }
+            row[c] = stored[0];
+            c = c + 1;
+        }
+        if (table.primary >= 0) {
+            let key = _MemSql_KeyOf(row[table.primary]);
+            if (__runtime_object_get(table.keys, key) != null || __runtime_object_get(batch, key) != null) {
+                return [0, _MemSql_DuplicateKey(table, row[table.primary])];
+            }
+            __runtime_object_set(batch, key, true);
+        }
+        __runtime_array_push(fresh, row);
+        r = r + 1;
+    }
+    let i = 0;
+    while (i < __runtime_array_length(fresh)) {
+        __runtime_array_push(table.rows, fresh[i]);
+        if (table.primary >= 0) {
+            __runtime_object_set(table.keys, _MemSql_KeyOf(fresh[i][table.primary]), true);
+        }
+        i = i + 1;
+    }
+    return [__runtime_array_length(fresh), null];
+}
+
+function _MemSql_Update(db, node, params) {
+    let found = _MemSql_Table(db, node);
+    if (found[1] != null) {
+        return found;
+    }
+    let table = found[0];
+    let err = _MemSql_CheckColumns(node.where, table, null);
+    // positions[i]: the table position the i-th SET assigns.
+    let positions = [];
+    let i = 0;
+    while (err == null && i < __runtime_array_length(node.sets)) {
+        let position = __runtime_object_get(table.positions, node.sets[i][0]);
+        if (position == null) {
+            err = "Unknown column '" + node.sets[i][1] + "'";
+        } else {
+            err = _MemSql_CheckColumns(node.sets[i][2], table, null);
+        }
+        __runtime_array_push(positions, position);
+        i = i + 1;
+    }
+    if (err != null) {
+        return [0, err];
+    }
+    let rows = [];
+    let changed = 0;
+    let r = 0;
+    while (r < __runtime_array_length(table.rows)) {
+        let row = table.rows[r];
+        let match = _MemSql_Matches(node.where, table, row, params);
+        if (match[1] != null) {
+            return [0, match[1]];
+        }
+        if (match[0]) {
+            let updated = [];
+            let c = 0;
+            while (c < __runtime_array_length(row)) {
+                __runtime_array_push(updated, row[c]);
+                c = c + 1;
+            }
+            let s = 0;
+            while (s < __runtime_array_length(node.sets)) {
+                let value = _MemSql_Eval(node.sets[s][2], table, row, params);
+                if (value[1] != null) {
+                    return [0, value[1]];
+                }
+                let stored = _MemSql_Coerce(table, table.columns[positions[s]], value[0]);
+                if (stored[1] != null) {
+                    return [0, stored[1]];
+                }
+                updated[positions[s]] = stored[0];
+                s = s + 1;
+            }
+            __runtime_array_push(rows, updated);
+            changed = changed + 1;
+        } else {
+            __runtime_array_push(rows, row);
+        }
+        r = r + 1;
+    }
+    err = _MemSql_IndexRows(table, rows);
+    if (err != null) {
+        return [0, err];
+    }
+    table.rows = rows;
+    return [changed, null];
+}
+
+function _MemSql_Delete(db, node, params) {
+    let found = _MemSql_Table(db, node);
+    if (found[1] != null) {
+        return found;
+    }
+    let table = found[0];
+    let err = _MemSql_CheckColumns(node.where, table, null);
+    if (err != null) {
+        return [0, err];
+    }
+    let kept = [];
+    let r = 0;
+    while (r < __runtime_array_length(table.rows)) {
+        let match = _MemSql_Matches(node.where, table, table.rows[r], params);
+        if (match[1] != null) {
+            return [0, match[1]];
+        }
+        if (!match[0]) {
+            __runtime_array_push(kept, table.rows[r]);
+        }
+        r = r + 1;
+    }
+    let removed = __runtime_array_length(table.rows) - __runtime_array_length(kept);
+    _MemSql_IndexRows(table, kept);
+    table.rows = kept;
+    return [removed, null];
+}
+
+// ---------------------------------------------------------------------------
+// SELECT
+// ---------------------------------------------------------------------------
+
+// Orders two sort entries ([keys, row]) by `order`. NULL sorts first
+// ascending, last descending. Returns [order, error].
+function _MemSql_CompareKeys(order, a, b) {
+    let i = 0;
+    while (i < __runtime_array_length(order)) {
+        let x = a[0][i];
+        let y = b[0][i];
+        let xNull = __runtime_value_kind(x) == "null";
+        let yNull = __runtime_value_kind(y) == "null";
+        let result = 0;
+        if (xNull || yNull) {
+            if (xNull && !yNull) {
+                result = 0 - 1;
+            } else if (yNull && !xNull) {
+                result = 1;
+            }
+        } else {
+            let compared = Core_Compare(x, y);
+            if (compared[1] != null) {
+                return [0, "ORDER BY: " + compared[1]];
+            }
+            result = compared[0];
+        }
+        if (order[i].descending) {
+            result = 0 - result;
+        }
+        if (result != 0) {
+            return [result, null];
+        }
+        i = i + 1;
+    }
+    return [0, null];
+}
+
+// Stable bottom-up merge sort of entries. Returns [sorted, error].
+function _MemSql_Sort(order, entries) {
+    let n = __runtime_array_length(entries);
+    let source = entries;
+    let width = 1;
+    while (width < n) {
+        let target = [];
+        let lo = 0;
+        while (lo < n) {
+            let mid = lo + width;
+            if (mid > n) {
+                mid = n;
+            }
+            let hi = mid + width;
+            if (hi > n) {
+                hi = n;
+            }
+            let i = lo;
+            let j = mid;
+            while (i < mid || j < hi) {
+                let takeLeft = j >= hi;
+                if (i < mid && j < hi) {
+                    let compared = _MemSql_CompareKeys(order, source[i], source[j]);
+                    if (compared[1] != null) {
+                        return [null, compared[1]];
+                    }
+                    takeLeft = compared[0] <= 0;
+                }
+                if (takeLeft) {
+                    __runtime_array_push(target, source[i]);
+                    i = i + 1;
+                } else {
+                    __runtime_array_push(target, source[j]);
+                    j = j + 1;
+                }
+            }
+            lo = hi;
+        }
+        source = target;
+        width = width * 2;
+    }
+    return [source, null];
+}
+
+// LIMIT / OFFSET value: a non-negative integer. Returns [n, error].
+function _MemSql_Bound(node, params, what, fallback) {
+    if (node == null) {
+        return [fallback, null];
+    }
+    let err = _MemSql_CheckColumns(node, null, null);
+    if (err != null) {
+        return [0, what + " cannot refer to columns"];
+    }
+    let value = _MemSql_Eval(node, null, null, params);
+    if (value[1] != null) {
+        return value;
+    }
+    if (__runtime_value_kind(value[0]) != "integer" || value[0] < 0) {
+        return [0, what + " must be a non-negative integer"];
+    }
+    return value;
+}
+
+// Returns [[columns, rows], error].
+function _MemSql_Select(db, node, params) {
+    let table = null;
+    if (node.table != null) {
+        let found = _MemSql_Table(db, node);
+        if (found[1] != null) {
+            return found;
+        }
+        table = found[0];
+    }
+
+    // Output column names, and the select-list names ORDER BY may use.
+    let columns = [];
+    let aliases = __runtime_create_object();
+    let err = null;
+    if (node.star) {
+        let i = 0;
+        while (i < __runtime_array_length(table.columns)) {
+            __runtime_array_push(columns, table.columns[i].text);
+            i = i + 1;
+        }
+    } else if (node.count) {
+        __runtime_array_push(columns, node.countName);
+    } else {
+        let i = 0;
+        while (err == null && i < __runtime_array_length(node.items)) {
+            let item = node.items[i];
+            err = _MemSql_CheckColumns(item.expr, table, null);
+            __runtime_array_push(columns, item.text);
+            if (__runtime_object_get(aliases, item.name) == null) {
+                __runtime_object_set(aliases, item.name, item);
+            }
+            i = i + 1;
+        }
+    }
+    if (err == null) {
+        err = _MemSql_CheckColumns(node.where, table, null);
+    }
+    let k = 0;
+    while (err == null && k < __runtime_array_length(node.order)) {
+        err = _MemSql_CheckColumns(node.order[k].expr, table, aliases);
+        k = k + 1;
+    }
+    if (err != null) {
+        return [null, err];
+    }
+    let limit = _MemSql_Bound(node.limit, params, "LIMIT", 0 - 1);
+    if (limit[1] != null) {
+        return [null, limit[1]];
+    }
+    let offset = _MemSql_Bound(node.offset, params, "OFFSET", 0);
+    if (offset[1] != null) {
+        return [null, offset[1]];
+    }
+
+    // Rows that pass WHERE (one empty row when there is no table).
+    let source = [[]];
+    if (table != null) {
+        source = table.rows;
+    }
+    let matching = [];
+    let r = 0;
+    while (r < __runtime_array_length(source)) {
+        let match = _MemSql_Matches(node.where, table, source[r], params);
+        if (match[1] != null) {
+            return [null, match[1]];
+        }
+        if (match[0]) {
+            __runtime_array_push(matching, source[r]);
+        }
+        r = r + 1;
+    }
+
+    // Output rows, each with its sort keys: entries are [keys, output].
+    let entries = [];
+    if (node.count) {
+        __runtime_array_push(entries, [[], [__runtime_array_length(matching)]]);
+    } else {
+        r = 0;
+        while (r < __runtime_array_length(matching)) {
+            let row = matching[r];
+            let output = row;
+            if (!node.star) {
+                output = [];
+                let i = 0;
+                while (i < __runtime_array_length(node.items)) {
+                    let value = _MemSql_Eval(node.items[i].expr, table, row, params);
+                    if (value[1] != null) {
+                        return [null, value[1]];
+                    }
+                    __runtime_array_push(output, value[0]);
+                    i = i + 1;
+                }
+            }
+            let keys = [];
+            k = 0;
+            while (k < __runtime_array_length(node.order)) {
+                let expr = node.order[k].expr;
+                let value = null;
+                let item = null;
+                if (expr.kind == "column") {
+                    item = __runtime_object_get(aliases, expr.name);
+                }
+                if (item != null) {
+                    value = _MemSql_Eval(item.expr, table, row, params);
+                } else {
+                    value = _MemSql_Eval(expr, table, row, params);
+                }
+                if (value[1] != null) {
+                    return [null, value[1]];
+                }
+                __runtime_array_push(keys, value[0]);
+                k = k + 1;
+            }
+            __runtime_array_push(entries, [keys, output]);
+            r = r + 1;
+        }
+        if (__runtime_array_length(node.order) > 0) {
+            let sorted = _MemSql_Sort(node.order, entries);
+            if (sorted[1] != null) {
+                return [null, sorted[1]];
+            }
+            entries = sorted[0];
+        }
+    }
+
+    let rows = [];
+    let i = offset[0];
+    while (i < __runtime_array_length(entries) && (limit[0] < 0 || __runtime_array_length(rows) < limit[0])) {
+        __runtime_array_push(rows, entries[i][1]);
+        i = i + 1;
+    }
+    return [[columns, rows], null];
+}
+
+// Checks `params` against the statement's placeholders. Returns an error or null.
+function _MemSql_CheckParams(node, params) {
+    let count = __runtime_array_length(params);
+    if (count != node.params) {
+        return "Expected " + __int_to_string(node.params) + " parameters, got " + __int_to_string(count);
+    }
+    let i = 0;
+    while (i < count) {
+        let kind = __runtime_value_kind(params[i]);
+        if (!_MemSql_IsValueKind(kind)) {
+            return "Parameter " + __int_to_string(i + 1) + " has unsupported type " + kind;
+        }
+        i = i + 1;
+    }
+    return null;
+}
+
+// Runs a non-SELECT statement. Returns [affectedRows, error].
+function _MemSql_Execute(db, node, params) {
+    let kind = node.kind;
+    if (kind == "create") {
+        return _MemSql_Create(db, node);
+    }
+    if (kind == "drop") {
+        return _MemSql_Drop(db, node);
+    }
+    if (kind == "insert") {
+        return _MemSql_Insert(db, node, params);
+    }
+    if (kind == "update") {
+        return _MemSql_Update(db, node, params);
+    }
+    return _MemSql_Delete(db, node, params);
+}

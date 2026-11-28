@@ -411,3 +411,53 @@ TEST(ParserTest, TildeIsUnary) {
     ASSERT_NE(unary, nullptr);
     EXPECT_EQ(unary->op, TokenType::Tilde);
 }
+
+// --- Lexer errors reach the parser as a clean error, never a crash ---------
+// The lexer stops at its first error without an EndOfFile token; the parser
+// used to read past the end of the token vector (segfault or bad_alloc).
+
+static std::string parse_error_for(const std::string& source) {
+    Lexer lexer(source);
+    Parser parser(lexer.tokenize());
+    auto program = parser.parse();
+    EXPECT_NE(program, nullptr);
+    EXPECT_TRUE(parser.has_error()) << source;
+    return parser.error_message();
+}
+
+TEST(ParserLexerErrorTest, UnterminatedStringIsReported) {
+    const std::string message = parse_error_for("print(\"abc");
+    EXPECT_EQ(message.rfind("Unterminated string at line 1, column", 0), 0u) << message;
+}
+
+TEST(ParserLexerErrorTest, StrayBackslashIsReported) {
+    const std::string message = parse_error_for("print(\"a \"\\t\" b\");");
+    EXPECT_EQ(message.rfind("Unexpected character '\\' at line 1, column", 0), 0u) << message;
+}
+
+TEST(ParserLexerErrorTest, StrayBackslashInAnExpression) {
+    const std::string message = parse_error_for("let x = 1 \\ 2;");
+    EXPECT_NE(message.find("Unexpected character '\\'"), std::string::npos) << message;
+}
+
+TEST(ParserLexerErrorTest, ErrorOnALaterLineHasItsLine) {
+    const std::string message = parse_error_for("let a = 1;\nlet b = 2;\nlet c = \"oops;\n");
+    EXPECT_NE(message.find("line 3"), std::string::npos) << message;
+}
+
+TEST(ParserLexerErrorTest, StatementsBeforeTheErrorStillParse) {
+    Lexer lexer("let a = 1;\nlet b = \"x");
+    Parser parser(lexer.tokenize());
+    auto program = parser.parse();
+    ASSERT_NE(program, nullptr);
+    EXPECT_TRUE(parser.has_error());
+    EXPECT_EQ(program->statements.size(), 1u);
+}
+
+TEST(ParserLexerErrorTest, EmptyTokenListIsAnEmptyProgram) {
+    Parser parser(std::vector<Token>{});
+    auto program = parser.parse();
+    ASSERT_NE(program, nullptr);
+    EXPECT_FALSE(parser.has_error());
+    EXPECT_TRUE(program->statements.empty());
+}

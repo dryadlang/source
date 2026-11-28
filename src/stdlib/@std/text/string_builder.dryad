@@ -1,0 +1,138 @@
+// @std/text/string_builder.dryad
+// StringBuilder: appends into one growing Buffer.
+
+import { ArgumentNullException, ArgumentOutOfRangeException } from "@std/core/exceptions";
+import {
+    Buffer_New, Buffer_AsString, Buffer_Len, Buffer_Slice, Buffer_Resize, Buffer_Dispose,
+    Buffer_GetActualHandle, Buffer_GetOffset
+} from "@std/buffers/buffer";
+import { Bytes_Copy } from "@std/bytes/bytes";
+import { _Text_MaxInt } from "@std/text/internal";
+
+// Capacity >= needed, doubling from `capacity` (falls back to exactly
+// `needed` when doubling would overflow 64 bits).
+function _StringBuilder_GrownCapacity(capacity, needed) {
+    let newCap = capacity;
+    if (newCap < 1) {
+        newCap = 1;
+    }
+    while (newCap < needed) {
+        if (newCap > (_Text_MaxInt - needed) / 2) {
+            newCap = needed;
+        } else {
+            newCap = newCap * 2;
+        }
+    }
+    return newCap;
+}
+
+class StringBuilder {
+    constructor(initialCapacity = 16) {
+        if (__runtime_value_kind(initialCapacity) != "integer") {
+            initialCapacity = 16;
+        }
+        if (initialCapacity < 1) {
+            initialCapacity = 1;
+        }
+        this._buffer = Buffer_New(initialCapacity);
+        this._capacity = initialCapacity;
+        this._length = 0;
+    }
+
+    _ensureCapacity(needed) {
+        if (this._capacity >= needed) {
+            return null;
+        }
+        let newCap = _StringBuilder_GrownCapacity(this._capacity, needed);
+        let err = Buffer_Resize(this._buffer, newCap);
+        if (__runtime_value_kind(err) == "string") {
+            return err;
+        }
+        this._capacity = newCap;
+        return null;
+    }
+
+    // Writes the bytes of `text` at the end (capacity already ensured).
+    _writeString(text) {
+        __string_to_bytes(text, Buffer_GetActualHandle(this._buffer), Buffer_GetOffset(this._buffer) + this._length);
+        this._length = this._length + __string_length(text);
+        return null;
+    }
+
+    append(text) {
+        if (__runtime_value_kind(text) != "string") {
+            return ArgumentOutOfRangeException("text must be a string");
+        }
+        let err = this._ensureCapacity(this._length + __string_length(text));
+        if (err != null) {
+            return err;
+        }
+        return this._writeString(text);
+    }
+
+    // Appends one single-byte string.
+    appendChar(ch) {
+        if (__runtime_value_kind(ch) != "string") {
+            return ArgumentOutOfRangeException("ch must be a string");
+        }
+        if (__string_length(ch) != 1) {
+            return ArgumentOutOfRangeException("ch must be a single byte");
+        }
+        let err = this._ensureCapacity(this._length + 1);
+        if (err != null) {
+            return err;
+        }
+        return this._writeString(ch);
+    }
+
+    appendBuffer(buf) {
+        if (buf == null) {
+            return ArgumentNullException("buf");
+        }
+        if (__runtime_value_kind(buf) != "object") {
+            return ArgumentOutOfRangeException("buf must be a Buffer");
+        }
+        let srcLen = Buffer_Len(buf);
+        if (srcLen == null) {
+            return ArgumentOutOfRangeException("buf must be a Buffer");
+        }
+        if (__runtime_value_kind(srcLen) != "integer") {
+            return srcLen;
+        }
+        let err = this._ensureCapacity(this._length + srcLen);
+        if (err != null) {
+            return err;
+        }
+        err = Bytes_Copy(this._buffer, this._length, buf, 0, srcLen);
+        if (err != null) {
+            return err;
+        }
+        this._length = this._length + srcLen;
+        return null;
+    }
+
+    toString() {
+        if (this._length == 0) {
+            return "";
+        }
+        return Buffer_AsString(Buffer_Slice(this._buffer, 0, this._length));
+    }
+
+    clear() {
+        this._length = 0;
+        return null;
+    }
+
+    length() {
+        return this._length;
+    }
+
+    dispose() {
+        if (__runtime_value_kind(this._buffer) != "string") {
+            Buffer_Dispose(this._buffer);
+        }
+        this._capacity = 0;
+        this._length = 0;
+        return null;
+    }
+}

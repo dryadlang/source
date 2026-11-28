@@ -1,0 +1,22 @@
+// @std/json/json.dryad
+// Barrel module: JSON (RFC 8259). Import from "@std/json".
+//
+//   parse.dryad      Json_Parse, Json_IsValid
+//   stringify.dryad  Json_Stringify, Json_StringifyPretty
+//
+// Mapping:
+//   JSON object  <-> Dryad object (__runtime_create_object / `{ ... }`)
+//   JSON array   <-> Dryad array
+//   JSON string  <-> string (UTF-8)
+//   JSON number  ->  integer when it has no fraction or exponent and fits in
+//                    64 bits, otherwise a correctly rounded float
+//   true / false <-> boolean, null <-> null
+// Floats are written with the shortest text that reads back exactly and keep
+// a `.0` when integral, so integers and floats survive a round trip. Class
+// instances are written through their toJson() method.
+//
+// Every function returns [value, error]; error is null on success. Nesting is
+// limited to 512 levels (deeper input, or a cycle, is an error).
+
+import { Json_Parse, Json_IsValid } from "@std/json/parse";
+import { Json_Stringify, Json_StringifyPretty } from "@std/json/stringify";

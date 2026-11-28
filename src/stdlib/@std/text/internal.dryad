@@ -1,0 +1,196 @@
+// @std/text/internal.dryad
+// Helpers shared by the @std/text modules. Not part of the public API.
+//
+// Text operations work on a scratch copy of a string's UTF-8 bytes: a raw
+// allocation from __alloc_bytes, read with __buffer_get and freed with
+// __free_bytes. Lengths are byte counts (__string_length).
+
+import { ArgumentNullException, ArgumentOutOfRangeException, Exception } from "@std/core/exceptions";
+
+let _Text_MaxInt = 9223372036854775807;
+
+// ---------------------------------------------------------------------------
+// Argument checks: each returns null when the value is acceptable, otherwise
+// the error string to return.
+// ---------------------------------------------------------------------------
+
+function _Text_CheckString(value, name) {
+    if (value == null) {
+        return ArgumentNullException(name);
+    }
+    if (__runtime_value_kind(value) != "string") {
+        return ArgumentOutOfRangeException(name + " must be a string");
+    }
+    return null;
+}
+
+function _Text_CheckInteger(value, name) {
+    if (__runtime_value_kind(value) != "integer") {
+        return ArgumentOutOfRangeException(name + " must be an integer");
+    }
+    return null;
+}
+
+
+// The error for an allocation that failed (same text as Buffer_New's).
+function _Text_AllocationError() {
+    return Exception("Failed to allocate buffer memory");
+}
+
+// ---------------------------------------------------------------------------
+// Raw bytes.
+// ---------------------------------------------------------------------------
+
+// Scratch copy of the bytes of `text` (always at least one byte allocated, so
+// "" works too). Free it with __free_bytes.
+function _Text_Bytes(text) {
+    let handle = __alloc_bytes(__string_length(text) + 1);
+    __string_to_bytes(text, handle, 0);
+    return handle;
+}
+
+// Bytes [start, end) of a handle as a string.
+function _Text_Range(handle, start, end) {
+    return __bytes_to_string(handle, start, end - start);
+}
+
+// Whether the `nlen` bytes of `needle` occur in `hay` at `pos`.
+function _Text_MatchesAt(hay, pos, needle, nlen) {
+    let i = 0;
+    while (i < nlen) {
+        if (__buffer_get(hay, pos + i) != __buffer_get(needle, i)) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// First index >= `fromIndex` where `needle` occurs in `hay`, or -1. An empty
+// needle matches at fromIndex clamped to [0, hayLen].
+function _Text_Find(hay, hayLen, needle, nlen, fromIndex) {
+    let i = fromIndex;
+    if (i < 0) {
+        i = 0;
+    }
+    if (nlen == 0) {
+        if (i > hayLen) {
+            return hayLen;
+        }
+        return i;
+    }
+    let lastStart = hayLen - nlen;
+    while (i <= lastStart) {
+        if (_Text_MatchesAt(hay, i, needle, nlen)) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// Last index where `needle` occurs in `hay`, or -1. An empty needle matches at
+// hayLen.
+function _Text_FindLast(hay, hayLen, needle, nlen) {
+    if (nlen == 0) {
+        return hayLen;
+    }
+    let i = hayLen - nlen;
+    while (i >= 0) {
+        if (_Text_MatchesAt(hay, i, needle, nlen)) {
+            return i;
+        }
+        i = i - 1;
+    }
+    return 0 - 1;
+}
+
+// ASCII whitespace: space, tab, line feed, carriage return.
+function _Text_IsWhitespace(b) {
+    return b == 32 || b == 9 || b == 10 || b == 13;
+}
+
+// Value of an ASCII digit byte (0-9, a-f, A-F), or -1.
+function _Text_DigitValue(b) {
+    if (b >= 48 && b <= 57) {
+        return b - 48;
+    }
+    if (b >= 97 && b <= 102) {
+        return b - 87;
+    }
+    if (b >= 65 && b <= 70) {
+        return b - 55;
+    }
+    return 0 - 1;
+}
+
+// ---------------------------------------------------------------------------
+// Building strings.
+// ---------------------------------------------------------------------------
+
+// Total byte length of `parts` joined with a `sepLen`-byte separator, or -1
+// when it does not fit in 64 bits. `parts` must hold only strings.
+function _Text_JoinedLength(parts, sepLen) {
+    let n = __runtime_array_length(parts);
+    let total = 0;
+    let i = 0;
+    while (i < n) {
+        let partLen = __string_length(parts[i]);
+        if (partLen > _Text_MaxInt - total) {
+            return 0 - 1;
+        }
+        total = total + partLen;
+        if (i < n - 1) {
+            if (sepLen > _Text_MaxInt - total) {
+                return 0 - 1;
+            }
+            total = total + sepLen;
+        }
+        i = i + 1;
+    }
+    return total;
+}
+
+// `parts` (strings) joined with `separator`, written into one allocation.
+// Returns null when the allocation fails.
+function _Text_JoinUnchecked(parts, separator) {
+    let n = __runtime_array_length(parts);
+    if (n == 0) {
+        return "";
+    }
+    if (n == 1) {
+        return parts[0];
+    }
+    let sepLen = __string_length(separator);
+    let total = _Text_JoinedLength(parts, sepLen);
+    if (total < 0) {
+        return null;
+    }
+    if (total == 0) {
+        return "";
+    }
+    let handle = __alloc_bytes(total);
+    if (handle == null) {
+        return null;
+    }
+    let offset = 0;
+    let i = 0;
+    while (i < n) {
+        let part = parts[i];
+        __string_to_bytes(part, handle, offset);
+        offset = offset + __string_length(part);
+        if (i < n - 1 && sepLen > 0) {
+            __string_to_bytes(separator, handle, offset);
+            offset = offset + sepLen;
+        }
+        i = i + 1;
+    }
+    let result = __bytes_to_string(handle, 0, total);
+    __free_bytes(handle);
+    return result;
+}
+
+// Concatenation of an array of strings.
+function _Text_Concat(parts) {
+    return _Text_JoinUnchecked(parts, "");
+}

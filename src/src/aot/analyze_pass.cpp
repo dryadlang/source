@@ -21,6 +21,7 @@ bool is_slow_opcode(Opcode op) {
         case Opcode::BIT_OR:
         case Opcode::BIT_XOR:
         case Opcode::BIT_NOT:
+        case Opcode::NEG:
         case Opcode::SHL:
         case Opcode::SHR:
         case Opcode::GET_ELEMENT:
@@ -99,6 +100,9 @@ void analyze_micro_ir(const IrModule& module, AnalyzeReport& report) {
                 finding.reason = "AOT would emit Variant/slow intrinsic dispatch";
                 finding.suggestion = "resolve slot types to STATIC or OBSERVED";
                 report.findings.push_back(finding);
+                // Every SLOW PATH finding counts in the summary; it used to
+                // list these yet report "Slow Path sites: 0".
+                report.slow_path_sites++;
             }
         }
     }

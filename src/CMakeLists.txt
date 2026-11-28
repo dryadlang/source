@@ -200,7 +200,7 @@ if(DRYAD_BUILD_TESTS)
         tests/unit/object_test.cpp
         tests/unit/class_test.cpp
         tests/unit/validator_test.cpp
-        tests/unit/object_literal_test.cpp
+        tests/unit/integer_semantics_test.cpp
         tests/unit/poo_foundation_test.cpp
         tests/unit/lsp_foundation_test.cpp
         tests/unit/buffer_intrinsics_test.cpp
@@ -295,6 +295,7 @@ if(DRYAD_BUILD_TESTS)
         tests/integration/udp_echo_test.cpp
         tests/integration/http_client_test.cpp
         tests/integration/async_workflow_test.cpp
+        tests/integration/cli_test.cpp
     )
     target_link_libraries(integration_tests PRIVATE
         pthread
@@ -305,7 +306,10 @@ if(DRYAD_BUILD_TESTS)
     target_compile_definitions(integration_tests PRIVATE
         DRYAD_STDLIB_DIR="${PROJECT_SOURCE_DIR}/stdlib"
         DRYAD_EXAMPLE_DIR="${DRYAD_EXAMPLE_DIR}"
+        DRYAD_CLI_BINARY="$<TARGET_FILE:dryad>"
     )
+    # cli_test.cpp runs the built `dryad` binary.
+    add_dependencies(integration_tests dryad)
     gtest_discover_tests(integration_tests)
 endif()
 

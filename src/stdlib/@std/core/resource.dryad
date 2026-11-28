@@ -1,0 +1,8 @@
+// @std/core/resource.dryad
+// IResource: something that holds a resource (a file, a socket, a native
+// handle, a pooled connection) and must be released with dispose().
+
+interface IResource {
+    // Releases the resource. Calling it again must be harmless.
+    dispose();
+}

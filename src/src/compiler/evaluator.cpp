@@ -201,18 +201,11 @@ Value ExpressionEvaluator::evaluate_bitwise(TokenType op, const Value& left, con
 
 Value ExpressionEvaluator::evaluate_comparison(TokenType op, const Value& left, const Value& right) {
     if (op == TokenType::EqualEqual) {
-        if (left.type() != right.type()) return Value(false);
-        if (left.is_null()) return Value(true);
-        if (left.is_boolean()) return Value(left.as_boolean() == right.as_boolean());
-        if (left.is_integer()) return Value(left.as_integer() == right.as_integer());
-        if (left.is_float()) return Value(left.as_float() == right.as_float());
-        if (left.is_string()) return Value(left.as_string() == right.as_string());
-        return Value(false);
+        return Value(left.equals(right));
     }
-    
+
     if (op == TokenType::BangEqual) {
-        Value eq = evaluate_comparison(TokenType::EqualEqual, left, right);
-        return Value(!eq.as_boolean());
+        return Value(!left.equals(right));
     }
     
     if (!left.is_number() || !right.is_number()) {

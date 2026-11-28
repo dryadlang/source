@@ -1,6 +1,7 @@
 // @std/core/disposable.dryad
-// IDisposable interface for resource cleanup
+// The pre-contract name of IResource, kept so existing code keeps working.
 
-interface IDisposable {
-    dispose(): void;
-}
+import { IResource } from "@std/core/resource";
+
+// @deprecated Use IResource.
+let IDisposable = IResource;

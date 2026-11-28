@@ -188,6 +188,7 @@ if(DRYAD_BUILD_TESTS)
     add_executable(unit_tests
         tests/unit/sample_test.cpp
         tests/unit/value_test.cpp
+        tests/unit/reference_equality_test.cpp
         tests/unit/lexer_test.cpp
         tests/unit/token_test.cpp
         tests/unit/parser_test.cpp

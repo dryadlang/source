@@ -1,0 +1,53 @@
+// @std/data/contracts.dryad
+// The contracts every data provider implements. Code written against them
+// works with any database a provider exists for; the stdlib ships the
+// contracts, the shared layer (@std/data) and one reference provider (memory).
+// Drivers for real databases (MySQL, PostgreSQL, SQLite...) are packages.
+//
+// Results follow the stdlib convention: [value, error] pairs, error strings
+// from @std/core/exceptions, never thrown exceptions.
+//
+// Values crossing the contracts are null, integer, float, string or boolean.
+// Parameters are bound positionally to `?` placeholders.
+
+import { IResource } from "@std/core/resource";
+
+// A driver: opens sessions for one kind of database. Register it with
+// Data_RegisterDriver(driver) and open sessions with Data_Open("<name>:<target>").
+interface IDataDriver {
+    // The URL scheme the driver answers to ("memory", "mysql"...).
+    readonly name: string;
+    // `target` is the part of the URL after "<name>:" (host, file, options;
+    // the driver defines its format). Returns [IDataSession, error].
+    open(target);
+}
+
+// An open session (a connection) to one database.
+interface IDataSession extends IResource {
+    // Runs a statement that returns no rows. Returns [affectedRows, error].
+    execute(sql, params);
+    // Runs a statement that returns rows. Returns [IRowCursor, error].
+    query(sql, params);
+    // Starts a transaction. Returns [IDataTransaction, error].
+    begin();
+}
+
+// Rows of a result, read forward once.
+interface IRowCursor extends IResource {
+    // Column names, in order.
+    readonly columns: array;
+    // Moves to the next row: true, false at the end, or an error string.
+    next();
+    // A value of the current row, by column name or zero-based index; null
+    // for an unknown column or before the first next().
+    get(column);
+}
+
+// A transaction started by IDataSession.begin(). dispose() rolls back a
+// transaction that was neither committed nor rolled back.
+interface IDataTransaction extends IResource {
+    // null or an error.
+    commit();
+    // null or an error.
+    rollback();
+}

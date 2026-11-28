@@ -1,6 +1,8 @@
 // @std/core/enumerable.dryad
-// IEnumerable interface for collection enumeration
+// IEnumerable: the original forEach-only contract. New code should implement
+// IIterable (@std/core/iterable), which extends it with iterator().
 
+// @deprecated Use IIterable.
 interface IEnumerable {
     forEach(callback);
 }

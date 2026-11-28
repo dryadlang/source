@@ -1,0 +1,102 @@
+// @std/core/ordering.dryad
+// Equality and ordering contracts, and the helpers the stdlib uses so that
+// values implementing them behave as expected in collections and sorting.
+
+import { ArgumentOutOfRangeException } from "@std/core/exceptions";
+
+// Values that decide their own equality (e.g. two Money(5, "EUR")).
+interface IEquivalent {
+    // true when `other` represents the same value.
+    equals(other);
+}
+
+// Values with a natural order.
+interface IOrdered {
+    // Negative, zero or positive as this is before, equal to or after `other`.
+    compareTo(other);
+}
+
+// a == b, except that an IEquivalent instance decides through equals().
+function Core_Equals(a, b) {
+    if (a instanceof IEquivalent) {
+        return a.equals(b) == true;
+    }
+    return a == b;
+}
+
+function _Core_Sign(n) {
+    if (n < 0) {
+        return 0 - 1;
+    }
+    if (n > 0) {
+        return 1;
+    }
+    return 0;
+}
+
+// -1, 0 or 1 comparing the bytes of two strings.
+function _Core_CompareStrings(a, b) {
+    if (a == b) {
+        return 0;
+    }
+    let na = __string_length(a);
+    let nb = __string_length(b);
+    let ha = __alloc_bytes(na + 1);
+    let hb = __alloc_bytes(nb + 1);
+    __string_to_bytes(a, ha, 0);
+    __string_to_bytes(b, hb, 0);
+    let result = 0;
+    let i = 0;
+    while (result == 0 && i < na && i < nb) {
+        result = _Core_Sign(__buffer_get(ha, i) - __buffer_get(hb, i));
+        i = i + 1;
+    }
+    __free_bytes(ha);
+    __free_bytes(hb);
+    if (result != 0) {
+        return result;
+    }
+    return _Core_Sign(na - nb);
+}
+
+function _Core_IsNumber(kind) {
+    return kind == "integer" || kind == "float";
+}
+
+// Orders two values: -1, 0 or 1. Numbers compare numerically (integers and
+// floats together), strings by bytes, booleans false < true, and IOrdered
+// instances through compareTo(). Returns [order, error]; values that cannot
+// be compared give an error.
+function Core_Compare(a, b) {
+    if (a instanceof IOrdered) {
+        let r = a.compareTo(b);
+        if (__runtime_value_kind(r) != "integer") {
+            return [0, ArgumentOutOfRangeException("compareTo must return an integer")];
+        }
+        return [_Core_Sign(r), null];
+    }
+    let ka = __runtime_value_kind(a);
+    let kb = __runtime_value_kind(b);
+    if (_Core_IsNumber(ka) && _Core_IsNumber(kb)) {
+        if (a < b) {
+            return [0 - 1, null];
+        }
+        if (a > b) {
+            return [1, null];
+        }
+        return [0, null];
+    }
+    if (ka == "string" && kb == "string") {
+        return [_Core_CompareStrings(a, b), null];
+    }
+    if (ka == "boolean" && kb == "boolean") {
+        if (a == b) {
+            return [0, null];
+        }
+        if (a) {
+            return [1, null];
+        }
+        return [0 - 1, null];
+    }
+    return [0, ArgumentOutOfRangeException("Cannot compare " + ka + " with " + kb)];
+}

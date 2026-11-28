@@ -8,9 +8,9 @@ import {
     InvalidOperationException,
     SocketException
 } from "@std/core/exceptions";
-import { IDisposable } from "@std/core/disposable";
+import { IResource } from "@std/core/resource";
 
-class TcpListener implements IDisposable {
+class TcpListener implements IResource {
     constructor(host, port, backlog = 128) {
         this._host = host;
         this._port = port;

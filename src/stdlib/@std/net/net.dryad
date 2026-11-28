@@ -60,8 +60,10 @@ import {
 import {
     HttpClient,
     HttpClient_Create,
-    HttpClient_create
+    HttpClient_create,
+    SocketHttpTransport
 } from "@std/net/http/http_client";
+import { IHttpTransport } from "@std/net/http/http_transport";
 import { HttpHeaders } from "@std/net/http/http_headers";
 import { HttpRequest } from "@std/net/http/http_request";
 import { HttpResponse, HttpResponse_Parse } from "@std/net/http/http_response";

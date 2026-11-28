@@ -1,7 +1,7 @@
 // @std/net/socket.dryad
 // Low-level TCP/UDP socket wrapper over network syscalls
 
-import { IDisposable } from "@std/core/disposable";
+import { IResource } from "@std/core/resource";
 import { SocketDomain_IPv4, SocketType_Stream, Shutdown_Both } from "@std/net/constants";
 import {
     _Net_validatePort,
@@ -64,7 +64,7 @@ function _Socket_validateBufferArgs(buffer, offset, count) {
     return null;
 }
 
-class Socket implements IDisposable {
+class Socket implements IResource {
     constructor(domain, type, protocol = 0) {
         this._fd = __socket(domain, type, protocol);
         this._connected = false;

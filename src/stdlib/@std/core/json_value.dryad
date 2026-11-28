@@ -1,0 +1,8 @@
+// @std/core/json_value.dryad
+// IJsonValue: a class instance that can be written as JSON (@std/json).
+
+interface IJsonValue {
+    // A JSON-compatible value (null, boolean, number, string, array, object,
+    // or another IJsonValue) that represents this instance.
+    toJson();
+}

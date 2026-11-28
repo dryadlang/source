@@ -1,0 +1,103 @@
+// @auto-test
+// IHttpTransport: an HttpClient sends through any transport that implements
+// the contract (here a fake server), with no network.
+
+import {
+    HttpClient, HttpClient_Create, HttpRequest, HttpResponse, HttpHeaders,
+    IHttpTransport, SocketHttpTransport
+} from "@std/net";
+
+function show(value) {
+    let kind = __runtime_value_kind(value);
+    if (kind == "string") {
+        return "\"" + value + "\"";
+    }
+    if (kind == "boolean") {
+        if (value) {
+            return "true";
+        }
+        return "false";
+    }
+    if (kind == "null") {
+        return "null";
+    }
+    if (kind == "integer") {
+        return __int_to_string(value);
+    }
+    return "<" + kind + ">";
+}
+
+function all(checks) {
+    let i = 0;
+    while (i < __runtime_array_length(checks)) {
+        let check = checks[i];
+        if (__runtime_value_kind(check[1]) != __runtime_value_kind(check[2]) || check[1] != check[2]) {
+            return check[0] + ": expected " + show(check[2]) + ", got " + show(check[1]);
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Answers every request locally and remembers what it saw.
+class FakeServer implements IHttpTransport {
+    constructor() {
+        this.seen = "";
+    }
+
+    send(request) {
+        this.seen = this.seen + request.method + " " + request.url + " [" + request.body + "];";
+        if (request.url == "http://fail.test/") {
+            return "connection refused";
+        }
+        return new HttpResponse(200, "OK", new HttpHeaders(), "echo:" + request.body);
+    }
+}
+
+class BrokenTransport implements IHttpTransport {
+    send(request) {
+        return 42;
+    }
+}
+
+function test_client_sends_through_the_transport() {
+    let server = new FakeServer();
+    let client = HttpClient_Create(server);
+    let got = client.get("http://example.test/a");
+    let posted = new HttpClient(server).post("http://example.test/b", "x=1");
+    return all([
+        ["status", got.statusCode, 200],
+        ["body", posted.body, "echo:x=1"],
+        ["requests reached the transport", server.seen,
+         "GET http://example.test/a [];POST http://example.test/b [x=1];"],
+        ["no error", client._lastError, null]
+    ]);
+}
+
+function test_transport_errors_are_returned() {
+    let client = HttpClient_Create(new FakeServer());
+    let result = client.get("http://fail.test/");
+    return all([
+        ["error returned", result, "connection refused"],
+        ["and remembered", client._lastError, "connection refused"]
+    ]);
+}
+
+function test_transports_must_keep_the_contract() {
+    let notATransport = HttpClient_Create(__runtime_create_object()).get("http://x.test/");
+    let broken = HttpClient_Create(new BrokenTransport()).get("http://x.test/");
+    return all([
+        ["not a transport", notATransport, "transport must implement IHttpTransport"],
+        ["bad result", broken, "transport returned neither an HttpResponse nor an error"]
+    ]);
+}
+
+function test_default_transport() {
+    let socket = new SocketHttpTransport();
+    return all([
+        ["is a transport", socket instanceof IHttpTransport, true],
+        ["bad URL error comes back", __runtime_value_kind(socket.send(new HttpRequest("GET", "nope", null, null))), "string"],
+        ["client.get on a bad URL returns the error", __runtime_value_kind(HttpClient_Create().get("nope")), "string"],
+        ["default client has no transport", HttpClient_Create()._transport, null]
+    ]);
+}

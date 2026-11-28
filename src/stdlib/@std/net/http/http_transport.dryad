@@ -1,0 +1,11 @@
+// @std/net/http/http_transport.dryad
+// IHttpTransport: how an HttpClient gets a request answered. The default
+// opens a TCP (or TLS) connection; a package can supply another (a proxy, a
+// Unix socket, a recorded/fake server for tests, HTTP/2...) and every
+// HttpClient method works through it unchanged.
+
+interface IHttpTransport {
+    // Sends an HttpRequest. Returns an HttpResponse, or an error string
+    // (NetworkException etc.) without throwing.
+    send(request);
+}

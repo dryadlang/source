@@ -1,0 +1,132 @@
+// @std/io/native_file_store.dryad
+// NativeFileStore: an IFileStore over the operating system's filesystem.
+
+import {
+    ArgumentException,
+    ObjectDisposedException,
+    FileNotFoundException,
+    IOException
+} from "@std/core/exceptions";
+import { IFileStore } from "@std/io/file_store";
+
+class NativeFileStore implements IFileStore {
+    constructor() {
+        this._disposed = false;
+    }
+
+    // Error for an empty path or a disposed store, or null.
+    _check(path, emptyError) {
+        if (path == null || path == "") {
+            return emptyError;
+        }
+        if (this._disposed) {
+            return ObjectDisposedException("NativeBackend");
+        }
+        return null;
+    }
+
+    readFile(path) {
+        let err = this._check(path, FileNotFoundException("Invalid path"));
+        if (err != null) {
+            return err;
+        }
+        let size = __filesize(path);
+        if (size < 0) {
+            return FileNotFoundException("File not found: " + path);
+        }
+        let fd = __open_read(path);
+        if (fd < 0) {
+            return FileNotFoundException("File not found: " + path);
+        }
+        let content = "";
+        if (size > 0) {
+            content = __read(fd, size);
+        }
+        __close(fd);
+        if (__runtime_value_kind(content) != "string") {
+            return IOException("Failed to read file: " + path);
+        }
+        return content;
+    }
+
+    writeFile(path, content) {
+        let err = this._check(path, ArgumentException("Path cannot be empty"));
+        if (err != null) {
+            return err;
+        }
+        let fd = __open_write(path);
+        if (fd < 0) {
+            return IOException("Failed to open file for writing: " + path);
+        }
+        let written = __write(fd, content);
+        __close(fd);
+        if (written != __string_length(content)) {
+            return IOException("Failed to write file: " + path);
+        }
+        return null;
+    }
+
+    exists(path) {
+        if (this._check(path, false) != null) {
+            return false;
+        }
+        return __exists(path);
+    }
+
+    removeFile(path) {
+        let err = this._check(path, ArgumentException("Path cannot be empty"));
+        if (err != null) {
+            return err;
+        }
+        if (!__exists(path)) {
+            return FileNotFoundException("File not found: " + path);
+        }
+        if (__unlink(path) < 0) {
+            return IOException("Failed to remove file: " + path);
+        }
+        return null;
+    }
+
+    renameFile(oldPath, newPath) {
+        let err = this._check(oldPath, ArgumentException("Old path cannot be empty"));
+        if (err == null) {
+            err = this._check(newPath, ArgumentException("New path cannot be empty"));
+        }
+        if (err != null) {
+            return err;
+        }
+        if (!__exists(oldPath)) {
+            return FileNotFoundException("File not found: " + oldPath);
+        }
+        if (__rename(oldPath, newPath) < 0) {
+            return IOException("Failed to rename file: " + oldPath + " -> " + newPath);
+        }
+        return null;
+    }
+
+    listDirectory(path) {
+        if (path == null || path == "") {
+            path = ".";
+        }
+        if (this._disposed) {
+            return [];
+        }
+        return __readdir(path);
+    }
+
+    mkdir(path) {
+        let err = this._check(path, ArgumentException("Path cannot be empty"));
+        if (err != null) {
+            return err;
+        }
+        if (__mkdir(path) < 0) {
+            return IOException("Failed to create directory: " + path);
+        }
+        return null;
+    }
+
+    dispose() {
+        this._disposed = true;
+        return null;
+    }
+}

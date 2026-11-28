@@ -7,6 +7,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <cstring>
+#include <vector>
 
 using namespace dryad;
 
@@ -314,4 +315,35 @@ TEST(MemoryIntrinsicsTest, WriteRejectsOverflowingRange) {
     EXPECT_EQ(r.as_integer(), -1);
     ::close(fd);
     MemoryManager::free_bytes(buf.as_integer());
+}
+
+TEST(MemoryManagerHandlesTest, FreedAllocationsAreForgotten) {
+    // Freed allocations used to stay in a linked list forever, so every
+    // buffer access walked all allocations ever made (O(n) per byte read).
+    const size_t baseline = MemoryManager::tracked_allocations();
+    std::vector<int64_t> handles;
+    for (int i = 0; i < 1000; ++i) {
+        handles.push_back(MemoryManager::alloc_bytes(16).as_integer());
+    }
+    EXPECT_EQ(MemoryManager::tracked_allocations(), baseline + 1000);
+    for (int64_t handle : handles) {
+        MemoryManager::free_bytes(handle);
+    }
+    EXPECT_EQ(MemoryManager::tracked_allocations(), baseline);
+}
+
+TEST(MemoryManagerHandlesTest, FreedAndUnknownHandlesAreRejected) {
+    const int64_t handle = MemoryManager::alloc_bytes(4).as_integer();
+    EXPECT_NE(handle, 0);
+    MemoryManager::buffer_set(handle, 1, 7);
+    EXPECT_EQ(MemoryManager::buffer_get(handle, 1).as_integer(), 7);
+    MemoryManager::free_bytes(handle);
+    EXPECT_TRUE(MemoryManager::buffer_get(handle, 1).is_null());
+    EXPECT_TRUE(MemoryManager::free_bytes(handle).is_null());  // double free is a no-op
+    EXPECT_TRUE(MemoryManager::buffer_get(123456789, 0).is_null());
+    // A new allocation never reuses a freed handle.
+    const int64_t next = MemoryManager::alloc_bytes(4).as_integer();
+    EXPECT_NE(next, handle);
+    EXPECT_TRUE(MemoryManager::buffer_get(handle, 0).is_null());
+    MemoryManager::free_bytes(next);
 }

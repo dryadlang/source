@@ -12,22 +12,25 @@
 
 namespace dryad {
 
-MemoryManager::AllocationMetadata* MemoryManager::allocations = nullptr;
+std::unordered_map<int64_t, std::shared_ptr<MemoryManager::AllocationMetadata>> MemoryManager::allocations;
+int64_t MemoryManager::next_handle = 1;
 std::mutex MemoryManager::allocation_mutex;
 
-MemoryManager::AllocationMetadata* MemoryManager::get_metadata(int64_t handle) {
-    AllocationMetadata* current = allocations;
-    while (current) {
-        if (reinterpret_cast<int64_t>(current) == handle) {
-            return current;
-        }
-        current = current->next;
+std::shared_ptr<MemoryManager::AllocationMetadata> MemoryManager::get_metadata(int64_t handle) {
+    auto it = allocations.find(handle);
+    if (it == allocations.end()) {
+        return nullptr;
     }
-    return nullptr;
+    return it->second;
+}
+
+size_t MemoryManager::tracked_allocations() {
+    std::lock_guard<std::mutex> lock(allocation_mutex);
+    return allocations.size();
 }
 
 void MemoryManager::validate_bounds(int64_t handle, int64_t index) {
-    AllocationMetadata* meta = get_metadata(handle);
+    auto meta = get_metadata(handle);
     if (!meta || meta->is_freed || index < 0 || index >= static_cast<int64_t>(meta->size)) {
         throw std::runtime_error("Buffer bounds check failed");
     }
@@ -52,26 +55,24 @@ Value MemoryManager::alloc_bytes(int64_t size) {
     
     std::lock_guard<std::mutex> lock(allocation_mutex);
     
-    AllocationMetadata* meta = nullptr;
+    auto meta = std::make_shared<AllocationMetadata>();
     try {
-        meta = new AllocationMetadata();
         meta->data = new uint8_t[static_cast<size_t>(size)]{};
     } catch (const std::bad_alloc&) {
-        delete meta;
         return Value();
     }
     meta->size = static_cast<size_t>(size);
     meta->is_freed = false;
-    meta->next = allocations;
-    allocations = meta;
-    
-    return Value(reinterpret_cast<int64_t>(meta));
+    const int64_t handle = next_handle++;
+    allocations.emplace(handle, std::move(meta));
+
+    return Value(handle);
 }
 
 Value MemoryManager::free_bytes(int64_t handle) {
     std::lock_guard<std::mutex> lock(allocation_mutex);
     
-    AllocationMetadata* meta = get_metadata(handle);
+    auto meta = get_metadata(handle);
     if (!meta || meta->is_freed) {
         return Value();
     }
@@ -79,7 +80,8 @@ Value MemoryManager::free_bytes(int64_t handle) {
     meta->is_freed = true;
     delete[] meta->data;
     meta->data = nullptr;
-    
+    allocations.erase(handle);
+
     return Value();
 }
 
@@ -90,7 +92,7 @@ Value MemoryManager::realloc(int64_t handle, int64_t new_size) {
     
     std::lock_guard<std::mutex> lock(allocation_mutex);
     
-    AllocationMetadata* meta = get_metadata(handle);
+    auto meta = get_metadata(handle);
     if (!meta || meta->is_freed) {
         return Value();
     }
@@ -119,8 +121,8 @@ Value MemoryManager::memmove(int64_t dest_handle, int64_t dest_offset,
 
     std::lock_guard<std::mutex> lock(allocation_mutex);
 
-    AllocationMetadata* dest_meta = get_metadata(dest_handle);
-    AllocationMetadata* src_meta = get_metadata(src_handle);
+    auto dest_meta = get_metadata(dest_handle);
+    auto src_meta = get_metadata(src_handle);
 
     if (!dest_meta || dest_meta->is_freed || !src_meta || src_meta->is_freed) {
         return Value();
@@ -150,8 +152,8 @@ Value MemoryManager::memcpy(int64_t dest_handle, int64_t src_handle, int64_t cou
     
     std::lock_guard<std::mutex> lock(allocation_mutex);
     
-    AllocationMetadata* dest_meta = get_metadata(dest_handle);
-    AllocationMetadata* src_meta = get_metadata(src_handle);
+    auto dest_meta = get_metadata(dest_handle);
+    auto src_meta = get_metadata(src_handle);
     
     if (!dest_meta || dest_meta->is_freed || !src_meta || src_meta->is_freed) {
         return Value();
@@ -174,7 +176,7 @@ Value MemoryManager::memset(int64_t handle, int64_t value, int64_t count) {
     
     std::lock_guard<std::mutex> lock(allocation_mutex);
     
-    AllocationMetadata* meta = get_metadata(handle);
+    auto meta = get_metadata(handle);
     if (!meta || meta->is_freed) {
         return Value();
     }
@@ -192,7 +194,7 @@ Value MemoryManager::buffer_get(int64_t handle, int64_t index) {
     try {
         std::lock_guard<std::mutex> lock(allocation_mutex);
         validate_bounds(handle, index);
-        AllocationMetadata* meta = get_metadata(handle);
+        auto meta = get_metadata(handle);
         return Value(static_cast<int64_t>(meta->data[index]));
     } catch (...) {
         return Value();
@@ -203,7 +205,7 @@ Value MemoryManager::buffer_set(int64_t handle, int64_t index, int64_t value) {
     try {
         std::lock_guard<std::mutex> lock(allocation_mutex);
         validate_bounds(handle, index);
-        AllocationMetadata* meta = get_metadata(handle);
+        auto meta = get_metadata(handle);
         meta->data[index] = static_cast<uint8_t>(value & 0xFF);
         return Value();
     } catch (...) {
@@ -218,7 +220,7 @@ Value MemoryManager::string_to_bytes(int64_t handle, int64_t offset, const std::
     
     std::lock_guard<std::mutex> lock(allocation_mutex);
     
-    AllocationMetadata* meta = get_metadata(handle);
+    auto meta = get_metadata(handle);
     if (!meta || meta->is_freed) {
         return Value();
     }
@@ -237,7 +239,7 @@ Value MemoryManager::read_fd_to_buffer(int64_t fd, int64_t handle, int64_t offse
         return Value(static_cast<int64_t>(-1));
     }
 
-    AllocationMetadata* meta = nullptr;
+    std::shared_ptr<AllocationMetadata> meta;
     {
         std::lock_guard<std::mutex> lock(allocation_mutex);
         meta = get_metadata(handle);
@@ -279,7 +281,7 @@ Value MemoryManager::write_fd_from_buffer(int64_t fd, int64_t handle, int64_t of
     std::vector<uint8_t> staging;
     {
         std::lock_guard<std::mutex> lock(allocation_mutex);
-        AllocationMetadata* meta = get_metadata(handle);
+        auto meta = get_metadata(handle);
         if (!meta || meta->is_freed || !meta->data) {
             return Value(static_cast<int64_t>(-1));
         }
@@ -315,7 +317,7 @@ Value MemoryManager::io_buffer(int64_t handle, int64_t offset, int64_t count,
         return Value(static_cast<int64_t>(-1));
     }
 
-    AllocationMetadata* meta = nullptr;
+    std::shared_ptr<AllocationMetadata> meta;
     std::vector<uint8_t> staging;
     {
         std::lock_guard<std::mutex> lock(allocation_mutex);
@@ -368,7 +370,7 @@ Value MemoryManager::sendto_buffer(int64_t fd, int64_t handle, int64_t offset, i
     std::vector<uint8_t> staging;
     {
         std::lock_guard<std::mutex> lock(allocation_mutex);
-        AllocationMetadata* meta = get_metadata(handle);
+        auto meta = get_metadata(handle);
         if (!meta || meta->is_freed || !meta->data) {
             return Value(static_cast<int64_t>(-1));
         }
@@ -402,7 +404,7 @@ Value MemoryManager::recvfrom_buffer(int64_t fd, int64_t handle, int64_t offset,
     socklen_t addrlen = sizeof(addr);
     std::memset(&addr, 0, sizeof(addr));
 
-    AllocationMetadata* meta = nullptr;
+    std::shared_ptr<AllocationMetadata> meta;
     {
         std::lock_guard<std::mutex> lock(allocation_mutex);
         meta = get_metadata(handle);
@@ -449,7 +451,7 @@ Value MemoryManager::bytes_to_string(int64_t handle, int64_t offset, int64_t cou
     
     std::lock_guard<std::mutex> lock(allocation_mutex);
     
-    AllocationMetadata* meta = get_metadata(handle);
+    auto meta = get_metadata(handle);
     if (!meta || meta->is_freed) {
         return Value();
     }

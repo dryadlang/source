@@ -51,6 +51,7 @@ import {
 } from "@std/net/dns";
 import {
     TlsStream,
+    TlsOptions,
     TlsStream_Connect,
     TlsStream_connect,
     TlsStream_IsAvailable,

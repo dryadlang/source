@@ -1,0 +1,138 @@
+// @std/text/split_join.dryad
+// Split, Join, Replace and ReplaceAll.
+
+import { ArgumentNullException, ArgumentOutOfRangeException } from "@std/core/exceptions";
+import {
+    _Text_MaxInt, _Text_CheckString, _Text_Bytes, _Text_Range, _Text_Find,
+    _Text_JoinedLength, _Text_JoinUnchecked, _Text_AllocationError
+} from "@std/text/internal";
+
+// Byte offsets of the non-overlapping occurrences of `needle` (non-empty) in
+// `text`, left to right; at most `limit` of them (-1: no limit).
+function _Text_Occurrences(text, needle, limit) {
+    let hay = _Text_Bytes(text);
+    let pattern = _Text_Bytes(needle);
+    let hayLen = __string_length(text);
+    let nlen = __string_length(needle);
+    let found = [];
+    let index = _Text_Find(hay, hayLen, pattern, nlen, 0);
+    while (index >= 0 && (limit < 0 || __runtime_array_length(found) < limit)) {
+        __runtime_array_push(found, index);
+        index = _Text_Find(hay, hayLen, pattern, nlen, index + nlen);
+    }
+    __free_bytes(hay);
+    __free_bytes(pattern);
+    return found;
+}
+
+// The pieces of `text` between the given occurrences of a `nlen`-byte needle.
+function _Text_Pieces(text, occurrences, nlen) {
+    let handle = _Text_Bytes(text);
+    let pieces = [];
+    let start = 0;
+    let i = 0;
+    let n = __runtime_array_length(occurrences);
+    while (i < n) {
+        __runtime_array_push(pieces, _Text_Range(handle, start, occurrences[i]));
+        start = occurrences[i] + nlen;
+        i = i + 1;
+    }
+    __runtime_array_push(pieces, _Text_Range(handle, start, __string_length(text)));
+    __free_bytes(handle);
+    return pieces;
+}
+
+// Splits `text` on every non-overlapping `separator` (not empty). `""` gives
+// `[""]`; a trailing separator gives a trailing empty part.
+// Returns [[string], error].
+function Text_Split(text, separator) {
+    let err = _Text_CheckString(text, "text");
+    if (err == null) {
+        err = _Text_CheckString(separator, "separator");
+    }
+    if (err == null && __string_length(separator) == 0) {
+        err = ArgumentOutOfRangeException("separator must not be empty");
+    }
+    if (err != null) {
+        return [[], err];
+    }
+    let occurrences = _Text_Occurrences(text, separator, 0 - 1);
+    return [_Text_Pieces(text, occurrences, __string_length(separator)), null];
+}
+
+// Joins an array of strings with `separator`; `[]` gives `""`. The result is
+// written once into a buffer of the final size. Returns [string, error].
+function Text_Join(parts, separator) {
+    if (parts == null) {
+        return ["", ArgumentNullException("parts")];
+    }
+    if (__runtime_value_kind(parts) != "array") {
+        return ["", ArgumentOutOfRangeException("parts must be an array")];
+    }
+    let err = _Text_CheckString(separator, "separator");
+    if (err != null) {
+        return ["", err];
+    }
+    let n = __runtime_array_length(parts);
+    let i = 0;
+    while (i < n) {
+        if (__runtime_value_kind(parts[i]) != "string") {
+            return ["", ArgumentOutOfRangeException("parts must contain only strings")];
+        }
+        i = i + 1;
+    }
+    if (_Text_JoinedLength(parts, __string_length(separator)) < 0) {
+        return ["", ArgumentOutOfRangeException("Join size too large")];
+    }
+    let result = _Text_JoinUnchecked(parts, separator);
+    if (result == null) {
+        return ["", _Text_AllocationError()];
+    }
+    return [result, null];
+}
+
+// Replaces the first (or every) non-overlapping `needle` with `replacement`.
+// Matches are found before anything is written, so the replacement text is
+// never rescanned.
+function _Text_ReplaceInternal(text, needle, replacement, replaceAll) {
+    let err = _Text_CheckString(text, "text");
+    if (err == null) {
+        err = _Text_CheckString(needle, "needle");
+    }
+    if (err == null) {
+        err = _Text_CheckString(replacement, "replacement");
+    }
+    if (err == null && __string_length(needle) == 0) {
+        err = ArgumentOutOfRangeException("needle must not be empty");
+    }
+    if (err != null) {
+        return ["", err];
+    }
+    let limit = 1;
+    if (replaceAll) {
+        limit = 0 - 1;
+    }
+    let occurrences = _Text_Occurrences(text, needle, limit);
+    let count = __runtime_array_length(occurrences);
+    if (count == 0) {
+        return [text, null];
+    }
+    let growth = __string_length(replacement) - __string_length(needle);
+    if (growth > 0 && growth > (_Text_MaxInt - __string_length(text)) / count) {
+        return ["", ArgumentOutOfRangeException("Replacement result too large")];
+    }
+    let pieces = _Text_Pieces(text, occurrences, __string_length(needle));
+    let result = _Text_JoinUnchecked(pieces, replacement);
+    if (result == null) {
+        return ["", _Text_AllocationError()];
+    }
+    return [result, null];
+}
+
+function Text_Replace(text, needle, replacement) {
+    return _Text_ReplaceInternal(text, needle, replacement, false);
+}
+
+function Text_ReplaceAll(text, needle, replacement) {
+    return _Text_ReplaceInternal(text, needle, replacement, true);
+}

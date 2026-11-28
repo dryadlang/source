@@ -1,0 +1,112 @@
+// @std/text/integer.dryad
+// Integer parsing and formatting in bases 2, 8, 10 and 16.
+
+import { ArgumentOutOfRangeException } from "@std/core/exceptions";
+import {
+    _Text_MaxInt, _Text_CheckString, _Text_CheckInteger, _Text_Bytes, _Text_DigitValue, _Text_Concat
+} from "@std/text/internal";
+
+let _Text_DigitNames = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"];
+
+function _Text_CheckBase(base) {
+    let err = _Text_CheckInteger(base, "base");
+    if (err == null && base != 2 && base != 8 && base != 10 && base != 16) {
+        err = ArgumentOutOfRangeException("base must be 2, 8, 10 or 16");
+    }
+    return err;
+}
+
+// Accumulates the digits handle[i..length) in `base`. Negative numbers are
+// accumulated below zero so that -9223372036854775808 fits. Returns
+// [value, error].
+function _Text_AccumulateDigits(handle, i, length, base, negative) {
+    let value = 0;
+    // Bound for value * base +/- digit: exact with int64 comparisons.
+    while (i < length) {
+        let d = _Text_DigitValue(__buffer_get(handle, i));
+        if (d < 0 || d >= base) {
+            return [0, ArgumentOutOfRangeException("Invalid digit")];
+        }
+        if (negative) {
+            if (value - (0 - _Text_MaxInt - 1 + d) / base < 0) {
+                return [0, ArgumentOutOfRangeException("Integer overflow")];
+            }
+            value = value * base - d;
+        } else {
+            if (value - (_Text_MaxInt - d) / base > 0) {
+                return [0, ArgumentOutOfRangeException("Integer overflow")];
+            }
+            value = value * base + d;
+        }
+        i = i + 1;
+    }
+    return [value, null];
+}
+
+// Parses an optional '+'/'-' followed by one or more digits of `base`. No
+// whitespace, underscores or "0x" prefix; overflow is an error.
+// Returns [int, error].
+function Text_ParseInt(text, base) {
+    let err = _Text_CheckString(text, "text");
+    if (err == null) {
+        err = _Text_CheckBase(base);
+    }
+    if (err != null) {
+        return [0, err];
+    }
+    let length = __string_length(text);
+    let handle = _Text_Bytes(text);
+    let i = 0;
+    let negative = false;
+    if (length > 0) {
+        let sign = __buffer_get(handle, 0);
+        if (sign == 43) {
+            i = 1;
+        } else if (sign == 45) {
+            negative = true;
+            i = 1;
+        }
+    }
+    let result = [0, ArgumentOutOfRangeException("No digits")];
+    if (i < length) {
+        result = _Text_AccumulateDigits(handle, i, length, base, negative);
+    }
+    __free_bytes(handle);
+    return result;
+}
+
+// Formats an integer in `base` with lowercase digits; negative values get a
+// leading '-'. Returns [string, error].
+function Text_FormatInt(value, base) {
+    let err = _Text_CheckInteger(value, "value");
+    if (err == null) {
+        err = _Text_CheckBase(base);
+    }
+    if (err != null) {
+        return ["", err];
+    }
+    if (value == 0) {
+        return ["0", null];
+    }
+    // Digits come from the remainder's magnitude, so INT64_MIN is never negated.
+    let reversed = [];
+    let rest = value;
+    while (rest != 0) {
+        let d = rest % base;
+        if (d < 0) {
+            d = 0 - d;
+        }
+        __runtime_array_push(reversed, _Text_DigitNames[d]);
+        rest = rest / base;
+    }
+    let parts = [];
+    if (value < 0) {
+        __runtime_array_push(parts, "-");
+    }
+    let i = __runtime_array_length(reversed) - 1;
+    while (i >= 0) {
+        __runtime_array_push(parts, reversed[i]);
+        i = i - 1;
+    }
+    return [_Text_Concat(parts), null];
+}

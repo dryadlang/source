@@ -1,0 +1,363 @@
+// @std/text/bigint.dryad
+// Arbitrary-precision non-negative integers for exact float conversion
+// (internal to @std/text).
+//
+// A big is an array of 24-bit limbs, least significant first, with no high
+// zero limbs (zero is []). With 24-bit limbs every intermediate product stays
+// below 2^53, so plain Dryad integers never overflow.
+
+let _Big_base = 16777216;
+
+function _Big_fromInt(n) {
+    let limbs = [];
+    let v = n;
+    while (v > 0) {
+        __runtime_array_push(limbs, v % _Big_base);
+        v = v / _Big_base;
+    }
+    return limbs;
+}
+
+function _Big_isZero(a) {
+    return __runtime_array_length(a) == 0;
+}
+
+// An array of `n` zeros.
+function _Big_zeros(n) {
+    let out = [];
+    let i = 0;
+    while (i < n) {
+        __runtime_array_push(out, 0);
+        i = i + 1;
+    }
+    return out;
+}
+
+// `a` without its high zero limbs.
+function _Big_trim(a) {
+    let n = __runtime_array_length(a);
+    let keep = n;
+    while (keep > 0 && a[keep - 1] == 0) {
+        keep = keep - 1;
+    }
+    if (keep == n) {
+        return a;
+    }
+    let out = [];
+    let i = 0;
+    while (i < keep) {
+        __runtime_array_push(out, a[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// The first `n` elements of an array (used to drop trailing items).
+function _Big_take(a, n) {
+    let out = [];
+    let i = 0;
+    while (i < n) {
+        __runtime_array_push(out, a[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+function _Big_cmp(a, b) {
+    let na = __runtime_array_length(a);
+    let nb = __runtime_array_length(b);
+    if (na != nb) {
+        if (na < nb) {
+            return 0 - 1;
+        }
+        return 1;
+    }
+    let i = na - 1;
+    while (i >= 0) {
+        if (a[i] != b[i]) {
+            if (a[i] < b[i]) {
+                return 0 - 1;
+            }
+            return 1;
+        }
+        i = i - 1;
+    }
+    return 0;
+}
+
+function _Big_bitLength(a) {
+    let n = __runtime_array_length(a);
+    if (n == 0) {
+        return 0;
+    }
+    let top = a[n - 1];
+    let bits = 0;
+    while (top > 0) {
+        bits = bits + 1;
+        top = top >> 1;
+    }
+    return (n - 1) * 24 + bits;
+}
+
+// ---------------------------------------------------------------------------
+// Arithmetic.
+// ---------------------------------------------------------------------------
+
+// a * m + add, for 0 <= m, add < 2^24.
+function _Big_mulAdd(a, m, add) {
+    let out = [];
+    let carry = add;
+    let i = 0;
+    let n = __runtime_array_length(a);
+    while (i < n) {
+        let t = a[i] * m + carry;
+        __runtime_array_push(out, t % _Big_base);
+        carry = t / _Big_base;
+        i = i + 1;
+    }
+    while (carry > 0) {
+        __runtime_array_push(out, carry % _Big_base);
+        carry = carry / _Big_base;
+    }
+    return _Big_trim(out);
+}
+
+// a * 10^n.
+function _Big_mulPow10(a, n) {
+    let out = a;
+    let left = n;
+    while (left >= 7) {
+        out = _Big_mulAdd(out, 10000000, 0);
+        left = left - 7;
+    }
+    let small = 1;
+    while (left > 0) {
+        small = small * 10;
+        left = left - 1;
+    }
+    if (small > 1) {
+        out = _Big_mulAdd(out, small, 0);
+    }
+    return out;
+}
+
+// a * 2^bits.
+function _Big_shl(a, bits) {
+    if (_Big_isZero(a) || bits == 0) {
+        return a;
+    }
+    let out = _Big_zeros(bits / 24);
+    let factor = 1 << (bits % 24);
+    let carry = 0;
+    let i = 0;
+    let n = __runtime_array_length(a);
+    while (i < n) {
+        let t = a[i] * factor + carry;
+        __runtime_array_push(out, t % _Big_base);
+        carry = t / _Big_base;
+        i = i + 1;
+    }
+    if (carry > 0) {
+        __runtime_array_push(out, carry);
+    }
+    return out;
+}
+
+// a * 2^(24 * limbs).
+function _Big_shlLimbs(a, limbs) {
+    if (_Big_isZero(a) || limbs == 0) {
+        return a;
+    }
+    let out = _Big_zeros(limbs);
+    let i = 0;
+    let n = __runtime_array_length(a);
+    while (i < n) {
+        __runtime_array_push(out, a[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// a - b, for a >= b.
+function _Big_sub(a, b) {
+    let out = [];
+    let borrow = 0;
+    let i = 0;
+    let na = __runtime_array_length(a);
+    let nb = __runtime_array_length(b);
+    while (i < na) {
+        let t = a[i] - borrow;
+        if (i < nb) {
+            t = t - b[i];
+        }
+        if (t < 0) {
+            t = t + _Big_base;
+            borrow = 1;
+        } else {
+            borrow = 0;
+        }
+        __runtime_array_push(out, t);
+        i = i + 1;
+    }
+    return _Big_trim(out);
+}
+
+// a * b (schoolbook; each partial product is below 2^48).
+function _Big_mul(a, b) {
+    let na = __runtime_array_length(a);
+    let nb = __runtime_array_length(b);
+    if (na == 0 || nb == 0) {
+        return [];
+    }
+    let out = _Big_zeros(na + nb);
+    let i = 0;
+    while (i < na) {
+        let carry = 0;
+        let j = 0;
+        while (j < nb) {
+            let t = out[i + j] + a[i] * b[j] + carry;
+            out[i + j] = t % _Big_base;
+            carry = t / _Big_base;
+            j = j + 1;
+        }
+        let pos = i + nb;
+        while (carry > 0) {
+            let t = out[pos] + carry;
+            out[pos] = t % _Big_base;
+            carry = t / _Big_base;
+            pos = pos + 1;
+        }
+        i = i + 1;
+    }
+    return _Big_trim(out);
+}
+
+// ---------------------------------------------------------------------------
+// Division.
+// ---------------------------------------------------------------------------
+
+// [floor(a / m), a mod m] for 0 < m < 2^24.
+function _Big_divSmall(a, m) {
+    let n = __runtime_array_length(a);
+    let out = _Big_zeros(n);
+    let rem = 0;
+    let i = n - 1;
+    while (i >= 0) {
+        let cur = rem * _Big_base + a[i];
+        out[i] = cur / m;
+        rem = cur % m;
+        i = i - 1;
+    }
+    return [_Big_trim(out), rem];
+}
+
+// [mantissa, limbIndex]: the top three limbs of `a` as a float, and the index
+// of the lowest of them. Used to estimate quotient digits.
+function _Big_topFloat(a) {
+    let m = 0.0;
+    let i = __runtime_array_length(a) - 1;
+    let used = 0;
+    while (i >= 0 && used < 3) {
+        m = m * 16777216.0 + __int_to_float(a[i]);
+        i = i - 1;
+        used = used + 1;
+    }
+    return [m, i + 1];
+}
+
+// Estimated quotient limb for rem / (b * 2^(24 j)), clamped to [0, 2^24).
+function _Big_estimateDigit(rem, bTop, j) {
+    let rTop = _Big_topFloat(rem);
+    let estimate = rTop[0] / bTop[0];
+    let e = rTop[1] - bTop[1] - j;
+    while (e > 0) {
+        estimate = estimate * 16777216.0;
+        e = e - 1;
+    }
+    while (e < 0) {
+        estimate = estimate / 16777216.0;
+        e = e + 1;
+    }
+    let digit = __float_to_int(estimate);
+    if (digit == null || digit > 16777215) {
+        return 16777215;
+    }
+    if (digit < 0) {
+        return 0;
+    }
+    return digit;
+}
+
+// [floor(a / b), a mod b], b != 0: long division in base 2^24. Each quotient
+// limb is estimated from the top limbs, then corrected exactly.
+function _Big_divBig(a, b) {
+    if (_Big_cmp(a, b) < 0) {
+        return [[], a];
+    }
+    let nb = __runtime_array_length(b);
+    let na = __runtime_array_length(a);
+    let quotient = _Big_zeros(na - nb + 1);
+    let rem = a;
+    let bTop = _Big_topFloat(b);
+    let j = na - nb;
+    while (j >= 0) {
+        let shifted = _Big_shlLimbs(b, j);
+        let digit = 0;
+        if (_Big_cmp(rem, shifted) >= 0) {
+            digit = _Big_estimateDigit(rem, bTop, j);
+            let product = _Big_mulAdd(shifted, digit, 0);
+            while (_Big_cmp(product, rem) > 0) {
+                digit = digit - 1;
+                product = _Big_sub(product, shifted);
+            }
+            rem = _Big_sub(rem, product);
+            while (_Big_cmp(rem, shifted) >= 0) {
+                digit = digit + 1;
+                rem = _Big_sub(rem, shifted);
+            }
+        }
+        quotient[j] = digit;
+        j = j - 1;
+    }
+    return [_Big_trim(quotient), rem];
+}
+
+// [floor(a / b), a mod b] with the quotient as an integer (below 2^62).
+function _Big_divToInt(a, b) {
+    let qr = _Big_divBig(a, b);
+    let limbs = qr[0];
+    let q = 0;
+    let i = __runtime_array_length(limbs) - 1;
+    while (i >= 0) {
+        q = q * _Big_base + limbs[i];
+        i = i - 1;
+    }
+    return [q, qr[1]];
+}
+
+// Decimal digits of a big as a string ("0" for zero).
+function _Big_toDecimal(a) {
+    if (_Big_isZero(a)) {
+        return "0";
+    }
+    // Groups of 7 digits, least significant first.
+    let groups = [];
+    let cur = a;
+    while (!_Big_isZero(cur)) {
+        let qr = _Big_divSmall(cur, 10000000);
+        __runtime_array_push(groups, qr[1]);
+        cur = qr[0];
+    }
+    let g = __runtime_array_length(groups) - 1;
+    let out = __int_to_string(groups[g]);
+    g = g - 1;
+    while (g >= 0) {
+        let chunk = __int_to_string(groups[g]);
+        while (__string_length(chunk) < 7) {
+            chunk = "0" + chunk;
+        }
+        out = out + chunk;
+        g = g - 1;
+    }
+    return out;
+}

@@ -186,13 +186,46 @@ Value Interpreter::evaluate(Expression* expr) {
     return evaluator_->evaluate(expr);
 }
 
+namespace {
+
+// Callers outside function bodies (top-level code, modules) still see a
+// top-level `return` as ReturnException, as before.
+void raise_flow(Flow flow, StatementExecutor& executor) {
+    switch (flow) {
+        case Flow::Normal:
+            return;
+        // A break/continue that reaches a function body or the top level
+        // had no enclosing loop. (It used to unwind into the *caller's*
+        // loop and break that one.)
+        case Flow::Break:
+            throw DryadException("'break' outside of a loop");
+        case Flow::Continue:
+            throw DryadException("'continue' outside of a loop");
+        case Flow::Return:
+            throw ReturnException(executor.take_return_value());
+    }
+}
+
+} // namespace
+
 void Interpreter::execute_statement(Statement* stmt) {
-    executor_->execute(stmt);
+    raise_flow(executor_->execute(stmt), *executor_);
 }
 
 void Interpreter::execute_block(const std::vector<std::unique_ptr<Statement>>& statements,
                                 std::shared_ptr<Environment> env) {
-    executor_->execute_block(statements, std::move(env));
+    raise_flow(executor_->execute_block(statements, std::move(env)), *executor_);
+}
+
+bool Interpreter::execute_function_body(const std::vector<std::unique_ptr<Statement>>& statements,
+                                        std::shared_ptr<Environment> env, Value& result) {
+    const Flow flow = executor_->execute_block(statements, std::move(env));
+    if (flow == Flow::Return) {
+        result = executor_->take_return_value();
+        return true;
+    }
+    raise_flow(flow, *executor_);
+    return false;
 }
 
 FunctionDeclaration* Interpreter::lookup_lambda_code(const FunctionExpression* expr) const {

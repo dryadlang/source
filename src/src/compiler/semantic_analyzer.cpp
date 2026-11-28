@@ -56,7 +56,7 @@ std::vector<Diagnostic> SemanticAnalyzer::analyze(Program* program) {
 
     register_builtin_types();
     globals_.insert("print");
-    function_signatures_["print"] = FunctionSignature{{}, 0, "void"};
+    function_signatures_["print"] = FunctionSignature{{}, 0, "void", true};
 
     collect_globals(program);
 
@@ -261,7 +261,7 @@ void SemanticAnalyzer::analyze_call(CallExpression* call, const std::shared_ptr<
 
     const auto& signature = signature_it->second;
     if (call->arguments.size() < signature.required_parameter_count ||
-        call->arguments.size() > signature.parameter_types.size()) {
+        (!signature.variadic && call->arguments.size() > signature.parameter_types.size())) {
         report_error("Function '" + ident->name + "' expects between " +
                          std::to_string(signature.required_parameter_count) + " and " +
                          std::to_string(signature.parameter_types.size()) + " arguments, got " +
@@ -301,8 +301,11 @@ std::string SemanticAnalyzer::analyze_expression(Expression* expr, const std::sh
             std::string left = analyze_expression(binary->left.get(), scope);
             std::string right = analyze_expression(binary->right.get(), scope);
             std::string inferred = infer_binary_type(binary->op, left, right);
+            // "unknown" is a dynamically typed operand (member access, call
+            // results...): it may be anything at run time, so it is not a
+            // mismatch. Only two different known types are.
             if (inferred == "unknown" && is_arithmetic(binary->op) && !left.empty() && !right.empty() &&
-                left != right) {
+                left != "unknown" && right != "unknown" && left != right) {
                 report_error("Invalid operands for binary expression: '" + left + "' and '" + right + "'",
                              binary->location);
             }
@@ -374,6 +377,13 @@ std::string SemanticAnalyzer::analyze_expression(Expression* expr, const std::sh
             auto* array = static_cast<ArrayExpression*>(expr);
             for (auto& element : array->elements) {
                 analyze_expression(element.get(), scope);
+            }
+            return "unknown";
+        }
+        case ASTNodeType::ObjectExpression: {
+            auto* object = static_cast<ObjectExpression*>(expr);
+            for (auto& property : object->properties) {
+                analyze_expression(property.value.get(), scope);
             }
             return "unknown";
         }

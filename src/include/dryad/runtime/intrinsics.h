@@ -4,7 +4,9 @@
 #include "dryad/runtime/value.h"
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
+#include <unordered_map>
 
 namespace dryad {
 
@@ -16,19 +18,26 @@ enum class IoBufferMode : std::uint8_t {
 class MemoryManager {
 private:
     struct AllocationMetadata {
-        size_t size;
-        bool is_freed;
-        uint8_t* data;
-        AllocationMetadata* next;
+        size_t size = 0;
+        bool is_freed = false;
+        uint8_t* data = nullptr;
     };
-    
-    static AllocationMetadata* allocations;
+
+    // Handles are ids from a counter (never reused), mapped to their
+    // allocation. Freeing removes the entry, so lookups stay O(1) and freed
+    // handles are rejected. Callers that drop the lock around blocking I/O
+    // keep the shared_ptr and re-check is_freed afterwards.
+    static std::unordered_map<int64_t, std::shared_ptr<AllocationMetadata>> allocations;
+    static int64_t next_handle;
     static std::mutex allocation_mutex;
-    
-    static AllocationMetadata* get_metadata(int64_t handle);
+
+    static std::shared_ptr<AllocationMetadata> get_metadata(int64_t handle);
     static void validate_bounds(int64_t handle, int64_t index);
-    
+
 public:
+    // Number of live (not yet freed) allocations.
+    static size_t tracked_allocations();
+
     static Value alloc_bytes(int64_t size);
     static Value free_bytes(int64_t handle);
     static Value realloc(int64_t handle, int64_t new_size);

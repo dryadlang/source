@@ -58,6 +58,8 @@ class TypeProfiler {
 public:
     void set_enabled(bool enabled) { enabled_ = enabled; }
     bool enabled() const { return enabled_; }
+    // true while a function is being profiled (observe_* would record).
+    bool active() const { return enabled_ && current_fn_ != nullptr; }
 
     void reset();
 

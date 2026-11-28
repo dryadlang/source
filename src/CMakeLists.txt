@@ -200,6 +200,7 @@ if(DRYAD_BUILD_TESTS)
         tests/unit/class_test.cpp
         tests/unit/validator_test.cpp
         tests/unit/poo_foundation_test.cpp
+        tests/unit/interface_contract_test.cpp
         tests/unit/lsp_foundation_test.cpp
         tests/unit/buffer_intrinsics_test.cpp
         tests/unit/buffer_test.cpp

@@ -575,7 +575,8 @@ std::unique_ptr<Expression> Parser::parse_equality() {
 std::unique_ptr<Expression> Parser::parse_comparison() {
     auto expr = parse_shift();
     
-    while (match({TokenType::Less, TokenType::LessEqual, TokenType::Greater, TokenType::GreaterEqual})) {
+    while (match({TokenType::Less, TokenType::LessEqual, TokenType::Greater, TokenType::GreaterEqual,
+                  TokenType::KeywordInstanceof})) {
         TokenType op = previous().type;
         auto right = parse_shift();
         expr = std::make_unique<BinaryExpression>(op, std::move(expr), std::move(right), previous().location);
@@ -973,6 +974,13 @@ std::unique_ptr<Statement> Parser::parse_interface_declaration(bool is_internal)
     (void)is_internal;
 
     Token name = consume(TokenType::Identifier, "Expected interface name");
+    std::vector<std::string> extends;
+    if (match(TokenType::KeywordExtends)) {
+        do {
+            Token base = consume(TokenType::Identifier, "Expected interface name after 'extends'");
+            extends.push_back(base.lexeme);
+        } while (match(TokenType::Comma));
+    }
     consume(TokenType::LeftBrace, "Expected '{' before interface body");
 
     std::vector<std::unique_ptr<PropertyDeclaration>> properties;
@@ -1002,7 +1010,7 @@ std::unique_ptr<Statement> Parser::parse_interface_declaration(bool is_internal)
     consume(TokenType::RightBrace, "Expected '}' after interface body");
 
     return std::make_unique<InterfaceDeclaration>(
-        name.lexeme, std::move(methods), std::move(properties), loc);
+        name.lexeme, std::move(methods), std::move(properties), loc, std::move(extends));
 }
 
 std::unique_ptr<Statement> Parser::parse_intrinsic_declaration() {

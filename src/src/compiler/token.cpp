@@ -105,6 +105,7 @@ std::string token_type_to_string(TokenType type) {
         {TokenType::KeywordFalse, "false"},
         {TokenType::KeywordNull, "null"},
         {TokenType::KeywordInternal, "internal"},
+        {TokenType::KeywordInstanceof, "instanceof"},
         {TokenType::KeywordExtern, "extern"},
         {TokenType::Error, "Error"}
     };

@@ -114,7 +114,18 @@ Value ExpressionEvaluator::evaluate_binary(BinaryExpression* expr) {
         case TokenType::EqualEqual:
         case TokenType::BangEqual:
             return evaluate_comparison(expr->op, left, right);
-        
+
+        case TokenType::KeywordInstanceof:
+            // `value instanceof T`: T is a class or interface; only class
+            // instances can match.
+            if (!right.is_class()) {
+                throw DryadException("Right-hand side of 'instanceof' must be a class or interface");
+            }
+            if (!left.is_instance()) {
+                return Value(false);
+            }
+            return Value(left.as_instance()->klass->is_subtype_of(right.as_class().get()));
+
         default:
             throw DryadException("Unknown binary operator");
     }

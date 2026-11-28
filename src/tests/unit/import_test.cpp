@@ -25,6 +25,117 @@ TEST(ImportTest, ParserRecognizesImportDeclaration) {
     EXPECT_EQ(import_stmt->module_path, "@std/io/file");
 }
 
+TEST(ImportTest, ParserRecognizesSideEffectImport) {
+    Lexer lexer(R"(import "@demo/plugin"; import "./local";)");
+    Parser parser(lexer.tokenize());
+    auto program = parser.parse();
+
+    ASSERT_FALSE(parser.has_error());
+    ASSERT_EQ(program->statements.size(), 2u);
+    auto* first = dynamic_cast<ImportDeclaration*>(program->statements[0].get());
+    auto* second = dynamic_cast<ImportDeclaration*>(program->statements[1].get());
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(second, nullptr);
+    EXPECT_TRUE(first->names.empty());
+    EXPECT_EQ(first->module_path, "@demo/plugin");
+    EXPECT_EQ(second->module_path, "./local");
+}
+
+TEST(ImportTest, MalformedImportsAreParseErrors) {
+    for (const char* source : {"import;", "import 5;", "import \"@demo/x\"", "import from \"@demo/x\";"}) {
+        Lexer lexer(source);
+        Parser parser(lexer.tokenize());
+        parser.parse();
+        EXPECT_TRUE(parser.has_error()) << source;
+    }
+}
+
+namespace {
+
+// A temporary library root with:
+//   @side/registry: a list other modules add to;
+//   @side/plugin:   adds "plugin" to the registry and prints, at load time.
+class SideEffectImportTest : public ::testing::TestWithParam<ExecutionMode> {
+protected:
+    void SetUp() override {
+        namespace fs = std::filesystem;
+        root_ = fs::temp_directory_path() / ("dryad_side_" + std::to_string(::getpid()));
+        fs::create_directories(root_ / "@side");
+        std::ofstream(root_ / "@side" / "registry.dryad")
+            << "let registered = [];\n"
+               "function Registry_Add(name) { __runtime_array_push(registered, name); return null; }\n"
+               "function Registry_Names() { return registered; }\n";
+        std::ofstream(root_ / "@side" / "plugin.dryad")
+            << "import { Registry_Add } from \"@side/registry\";\n"
+               "let pluginSecret = 7;\n"
+               "Registry_Add(\"plugin\");\n"
+               "print(\"plugin loaded\");\n";
+    }
+
+    void TearDown() override { std::filesystem::remove_all(root_); }
+
+    // Runs `source`, returning its stdout plus "error: <message>" if it threw.
+    std::string run(const std::string& source) {
+        Lexer lexer(source);
+        Parser parser(lexer.tokenize());
+        auto program = parser.parse();
+        if (parser.has_error()) {
+            return "parse error\n";
+        }
+        Interpreter interpreter;
+        interpreter.set_stdlib_root(DRYAD_STDLIB_DIR);
+        interpreter.set_library_paths({root_.string()});
+        if (GetParam() == ExecutionMode::Bytecode) {
+            interpreter.set_default_execution_mode(ExecutionMode::Bytecode);
+        }
+        testing::internal::CaptureStdout();
+        try {
+            interpreter.execute(program.get());
+        } catch (const std::exception& ex) {
+            return testing::internal::GetCapturedStdout() + "error: " + ex.what() + "\n";
+        }
+        return testing::internal::GetCapturedStdout();
+    }
+
+    std::filesystem::path root_;
+};
+
+} // namespace
+
+TEST_P(SideEffectImportTest, RunsTheModuleOnceAndBindsNothing) {
+    EXPECT_EQ(run(R"(
+        import "@side/plugin";
+        import "@side/plugin";
+        import { Registry_Names } from "@side/registry";
+        function count() { return __runtime_array_length(Registry_Names()); }
+        print(count());
+        print(Registry_Names()[0]);
+    )"), "plugin loaded\n1\nplugin\n");
+}
+
+TEST_P(SideEffectImportTest, DoesNotDefineTheModulesNames) {
+    const std::string out = run(R"(
+        import "@side/plugin";
+        print(pluginSecret);
+    )");
+    EXPECT_NE(out.find("plugin loaded\n"), std::string::npos) << out;
+    EXPECT_NE(out.find("error: "), std::string::npos) << out;
+    EXPECT_NE(out.find("pluginSecret"), std::string::npos) << out;
+}
+
+TEST_P(SideEffectImportTest, AMissingModuleIsAnError) {
+    const std::string out = run(R"(import "@side/nope";)");
+    EXPECT_NE(out.find("error: "), std::string::npos) << out;
+    EXPECT_NE(out.find("@side/nope"), std::string::npos) << out;
+}
+
+INSTANTIATE_TEST_SUITE_P(BothTiers, SideEffectImportTest,
+                         ::testing::Values(ExecutionMode::Interpreter, ExecutionMode::Bytecode),
+                         [](const ::testing::TestParamInfo<ExecutionMode>& info) {
+                             return info.param == ExecutionMode::Bytecode ? std::string("Bytecode")
+                                                                          : std::string("Interpreter");
+                         });
+
 TEST(ImportTest, LoadsStdlibModule) {
     std::string code = R"(
         import { MemoryBackend, VFS, VFS_writeFile, VFS_readFile } from "@std/io/vfs";

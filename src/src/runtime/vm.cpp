@@ -922,6 +922,7 @@ void VM::enter_function(size_t function_index, uint8_t argc) {
     frames_.push_back(std::move(frame));
 
     activate_function(function_index);
+    VM::check_arity(program_->functions[function_index].metadata, argc);
     slots_.clear();
     upvalues_.clear();
     if (argc > 0) {
@@ -932,6 +933,17 @@ void VM::enter_function(size_t function_index, uint8_t argc) {
         }
     }
     pc_ = 0;
+}
+
+// Bytecode functions take exactly their declared parameters: the compiler
+// routes calls that omit defaulted arguments to the interpreter. Anything else
+// is the interpreter's arity error, with the same message.
+void VM::check_arity(const FunctionMetadata& metadata, size_t argc) {
+    if (argc != metadata.parameter_count) {
+        const std::string count = std::to_string(metadata.parameter_count);
+        throw DryadException("Function expects between " + count + " and " + count +
+                             " arguments, got " + std::to_string(argc));
+    }
 }
 
 void VM::return_from_function() {

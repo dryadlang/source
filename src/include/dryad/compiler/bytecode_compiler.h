@@ -43,6 +43,10 @@ private:
     BytecodeBuilder builder_;
     std::unordered_map<std::string, uint16_t> slot_map_;
     std::unordered_map<std::string, uint16_t> function_indices_;
+    // Declared parameter count of each named function in the program. A call
+    // that passes a different number of arguments goes through CALL_GLOBAL, so
+    // the interpreter evaluates default values and reports arity errors.
+    std::unordered_map<std::string, size_t> function_arities_;
     std::unordered_map<std::string, std::string> slot_annotations_;
     const FunctionProfile* profile_ = nullptr;
     FunctionMetadata metadata_;

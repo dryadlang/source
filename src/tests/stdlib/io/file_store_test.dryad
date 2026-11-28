@@ -1,0 +1,163 @@
+// @auto-test
+// IFileStore: VFS and the Fs_* facade work with any store that implements
+// the contract, including one written by a user (here: a store that records
+// calls and delegates to MemoryFileStore).
+
+import {
+    IFileStore, MemoryFileStore, NativeFileStore, MemoryBackend, NativeBackend,
+    VFS, VFS_ReadFile, VFS_WriteFile, VFS_Exists, VFS_ListDirectory, VFS_RemoveFile,
+    VFS_RenameFile, VFS_Mkdir, VFS_Dispose,
+    Fs_SetBackend, Fs_ReadFile, Fs_WriteFile, Fs_Exists
+} from "@std/io";
+import { IResource } from "@std/core";
+
+function show(value) {
+    let kind = __runtime_value_kind(value);
+    if (kind == "string") {
+        return "\"" + value + "\"";
+    }
+    if (kind == "boolean") {
+        if (value) {
+            return "true";
+        }
+        return "false";
+    }
+    if (kind == "null") {
+        return "null";
+    }
+    if (kind == "integer") {
+        return __int_to_string(value);
+    }
+    return "<" + kind + ">";
+}
+
+function all(checks) {
+    let i = 0;
+    while (i < __runtime_array_length(checks)) {
+        let check = checks[i];
+        if (__runtime_value_kind(check[1]) != __runtime_value_kind(check[2]) || check[1] != check[2]) {
+            return check[0] + ": expected " + show(check[2]) + ", got " + show(check[1]);
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// A user-written store: records every call, keeps data in a MemoryFileStore.
+class RecordingStore implements IFileStore {
+    constructor() {
+        this.inner = new MemoryFileStore();
+        this.log = "";
+    }
+
+    _note(op, path) {
+        this.log = this.log + op + " " + path + ";";
+        return null;
+    }
+
+    readFile(path) {
+        this._note("read", path);
+        return this.inner.readFile(path);
+    }
+
+    writeFile(path, content) {
+        this._note("write", path);
+        return this.inner.writeFile(path, content);
+    }
+
+    exists(path) {
+        this._note("exists", path);
+        return this.inner.exists(path);
+    }
+
+    removeFile(path) {
+        this._note("remove", path);
+        return this.inner.removeFile(path);
+    }
+
+    renameFile(oldPath, newPath) {
+        this._note("rename", oldPath);
+        return this.inner.renameFile(oldPath, newPath);
+    }
+
+    listDirectory(path) {
+        this._note("list", path);
+        return this.inner.listDirectory(path);
+    }
+
+    mkdir(path) {
+        this._note("mkdir", path);
+        return this.inner.mkdir(path);
+    }
+
+    dispose() {
+        this._note("dispose", "-");
+        return this.inner.dispose();
+    }
+}
+
+function test_stores_implement_the_contract() {
+    return all([
+        ["MemoryBackend()", MemoryBackend() instanceof IFileStore, true],
+        ["NativeBackend()", NativeBackend() instanceof IFileStore, true],
+        ["new MemoryFileStore()", new MemoryFileStore() instanceof IFileStore, true],
+        ["new NativeFileStore()", new NativeFileStore() instanceof IFileStore, true],
+        ["a store is a resource", new MemoryFileStore() instanceof IResource, true],
+        ["user store", new RecordingStore() instanceof IFileStore, true]
+    ]);
+}
+
+function test_vfs_uses_a_user_store_with_normalized_paths() {
+    let store = new RecordingStore();
+    let vfs = VFS(store);
+    VFS_WriteFile(vfs, "/docs/./a.txt", "hello");
+    let read = VFS_ReadFile(vfs, "/docs/sub/../a.txt");
+    VFS_RenameFile(vfs, "/docs/a.txt", "/docs/b.txt");
+    let moved = VFS_Exists(vfs, "/docs/b.txt");
+    VFS_Mkdir(vfs, "/docs");
+    let listed = VFS_ListDirectory(vfs, "/docs");
+    VFS_RemoveFile(vfs, "/docs/b.txt");
+    VFS_Dispose(vfs);
+    return all([
+        ["read back", read, "hello"],
+        ["renamed", moved, true],
+        ["listed", __runtime_array_length(listed), 1],
+        ["calls reach the store, paths normalized", store.log,
+         "write /docs/a.txt;read /docs/a.txt;rename /docs/a.txt;exists /docs/b.txt;mkdir /docs;list /docs;remove /docs/b.txt;dispose -;"]
+    ]);
+}
+
+function test_fs_facade_uses_the_store() {
+    let store = new RecordingStore();
+    Fs_SetBackend(store);
+    Fs_WriteFile("/x.txt", "data");
+    let read = Fs_ReadFile("/x.txt");
+    let there = Fs_Exists("/x.txt");
+    Fs_SetBackend(NativeBackend());
+    return all([
+        ["read", read, "data"],
+        ["exists", there, true],
+        ["store saw the calls", store.log, "write /x.txt;read /x.txt;exists /x.txt;dispose -;"]
+    ]);
+}
+
+function test_backends_must_implement_the_contract() {
+    let notAStore = __runtime_create_object();
+    let vfs = VFS(notAStore);
+    return all([
+        ["read", VFS_ReadFile(vfs, "/a"), "Backend does not implement IFileStore"],
+        ["write", VFS_WriteFile(vfs, "/a", "x"), "Backend does not implement IFileStore"],
+        ["exists is false", VFS_Exists(vfs, "/a"), false],
+        ["list is empty", __runtime_array_length(VFS_ListDirectory(vfs, "/")), 0],
+        ["dispose is harmless", VFS_Dispose(vfs), null]
+    ]);
+}
+
+function test_non_string_paths_are_errors() {
+    let vfs = VFS(new MemoryFileStore());
+    return all([
+        ["read", VFS_ReadFile(vfs, 5), "Path must be a string"],
+        ["write", VFS_WriteFile(vfs, [1], "x"), "Path must be a string"],
+        ["exists", VFS_Exists(vfs, 5), false]
+    ]);
+}

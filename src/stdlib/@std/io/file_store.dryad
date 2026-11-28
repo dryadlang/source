@@ -1,0 +1,28 @@
+// @std/io/file_store.dryad
+// IFileStore: the contract behind the VFS. MemoryFileStore and
+// NativeFileStore implement it, and so can any package (a zip archive, an
+// object store, a remote share...). Pass an instance to VFS(...) or
+// Fs_SetBackend(...).
+//
+// Paths arrive validated and normalized (see @std/io/io_errors). Methods
+// return their result, or an error string from @std/core/exceptions;
+// they do not throw.
+
+import { IResource } from "@std/core/resource";
+
+interface IFileStore extends IResource {
+    // The file's content as a string, or FileNotFoundException.
+    readFile(path);
+    // Creates or replaces the file. null, or an error.
+    writeFile(path, content);
+    // true or false (never an error).
+    exists(path);
+    // null, or FileNotFoundException / IOException.
+    removeFile(path);
+    // null, or FileNotFoundException / IOException.
+    renameFile(oldPath, newPath);
+    // An array of names (an empty array when the store is unusable).
+    listDirectory(path);
+    // null, or an error.
+    mkdir(path);
+}

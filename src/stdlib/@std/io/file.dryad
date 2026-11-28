@@ -213,7 +213,7 @@ function Fs_Mkdir(path) {
 // Fs_SetBackend(backend): void
 // Override default VFS backend (for testing)
 // Parameters:
-//   backend - FileSystemBackend implementation (MemoryBackend or NativeBackend)
+//   backend - any IFileStore (@std/io/file_store): MemoryFileStore, NativeFileStore or your own
 // Returns:
 //   null
 // Usage:

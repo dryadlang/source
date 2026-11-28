@@ -483,7 +483,9 @@ void BytecodeCompiler::compile_call(CallExpression* expr) {
     }
 
     auto target = function_indices_.find(name);
-    if (target != function_indices_.end()) {
+    auto arity = function_arities_.find(name);
+    const bool full_arity = arity == function_arities_.end() || arity->second == argc;
+    if (target != function_indices_.end() && full_arity) {
         builder_.emit_call(target->second, argc);
         push_stack();
         return;
@@ -836,6 +838,15 @@ uint16_t BytecodeCompiler::compile_lambda(FunctionExpression* expr) {
     if (!body) {
         throw BytecodeUnsupported("Bytecode compiler: invalid function expression");
     }
+    // A lambda is called through CALL_VALUE with however many arguments the
+    // caller passes, and the VM has no way to evaluate a default value for a
+    // missing one. Leave such lambdas (and their enclosing function) to the
+    // interpreter.
+    for (const auto& param : *parameters) {
+        if (param.default_value) {
+            throw BytecodeUnsupported("Bytecode compiler: lambda with default parameter values");
+        }
+    }
     const std::vector<Statement*> body_statements = block_statements_of(body);
 
     // Free names that resolve to this function's cells or upvalues are captured;
@@ -1009,6 +1020,10 @@ std::vector<CompiledFunction> BytecodeCompiler::compile_named_functions(
     const std::vector<std::pair<FunctionDeclaration*, const FunctionProfile*>>& named,
     std::vector<FunctionDeclaration*>* compiled_decls) {
     function_indices_.clear();
+    function_arities_.clear();
+    for (const auto& entry : named) {
+        function_arities_[entry.first->name] = entry.first->parameters.size();
+    }
     lambda_functions_.clear();
     lambda_counter_ = 0;
     std::vector<CompiledFunction> compiled;

@@ -46,6 +46,9 @@ public:
     void push_stack(const Value& value);
     void clear_stack() { stack_.clear(); }
     void set_slot(uint16_t index, const Value& value);
+    // Throws the interpreter's arity error unless `argc` matches the function's
+    // parameter count.
+    static void check_arity(const FunctionMetadata& metadata, size_t argc);
     void set_upvalues(std::vector<Value> upvalues) { upvalues_ = std::move(upvalues); }
 
     void set_jit_delegate(VmJitDelegate* delegate);

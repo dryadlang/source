@@ -304,6 +304,7 @@ Value ExecutionEngine::invoke_bytecode_program(const CompiledProgram& program,
                                                uint16_t function_index,
                                                const std::vector<Value>& args,
                                                const std::vector<Value>& upvalues) {
+    VM::check_arity(program.functions.at(function_index).metadata, args.size());
     VM vm;
     vm.load_program(program, function_index);
     vm.set_upvalues(upvalues);
@@ -370,7 +371,10 @@ Value ExecutionEngine::invoke_function(FunctionDeclaration* decl,
             const CompiledProgram& program = active_program_
                                                  ? compiled_program_for(active_program_)
                                                  : resolve_bytecode_program();
-            if (receiver || !has_bytecode_function(program, decl->name)) {
+            // Fewer arguments than parameters need default values, which only
+            // the interpreter evaluates (it also reports arity errors).
+            const bool full_arity = args.size() == decl->parameters.size();
+            if (receiver || !full_arity || !has_bytecode_function(program, decl->name)) {
                 if (!function) {
                     throw DryadException("ExecutionEngine: interpreter fallback requires function object");
                 }
@@ -379,7 +383,7 @@ Value ExecutionEngine::invoke_function(FunctionDeclaration* decl,
             return invoke_bytecode_program(program, decl, args);
         }
         case ExecutionMode::AOT:
-            if (receiver) {
+            if (receiver || (function && args.size() != decl->parameters.size())) {
                 if (!function) {
                     throw DryadException("ExecutionEngine: interpreter fallback requires function object");
                 }

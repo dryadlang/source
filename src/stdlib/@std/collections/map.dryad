@@ -2,13 +2,18 @@
 // Key-value map with linear probing over entries
 
 import { List } from "@std/collections/list";
+import { ArrayIterator } from "@std/core/iterable";
+import { IEquivalent } from "@std/core/ordering";
+import { IKeyed } from "@std/collections/contracts";
 
+// Index of the entry for `key`, or -1. Keys match with ==, or through
+// equals() when the key implements IEquivalent.
 function _Map_findEntryIndex(map, key) {
+    let custom = key instanceof IEquivalent;
     let i = 0;
     while (i < map._size) {
-        let entry = map._entries[i];
-        let entryKey = __runtime_object_get(entry, "key");
-        if (entryKey == key) {
+        let entryKey = __runtime_object_get(map._entries[i], "key");
+        if (entryKey == key || (custom && key.equals(entryKey) == true)) {
             return i;
         }
         i = i + 1;
@@ -23,12 +28,19 @@ function _Map_createEntry(key, value) {
     return entry;
 }
 
-class Map {
+class Map implements IKeyed {
     constructor() {
         this._entries = [];
         this._size = 0;
     }
 
+    count: number {
+        get {
+            return this._size;
+        }
+    }
+
+    // Same as count (the original name).
     size: number {
         get {
             return this._size;
@@ -90,6 +102,18 @@ class Map {
             i = i + 1;
         }
         return null;
+    }
+
+    // An IIterator over [key, value] pairs, in insertion order.
+    iterator() {
+        let pairs = [];
+        let i = 0;
+        while (i < this._size) {
+            let entry = this._entries[i];
+            __runtime_array_push(pairs, [__runtime_object_get(entry, "key"), __runtime_object_get(entry, "value")]);
+            i = i + 1;
+        }
+        return new ArrayIterator(pairs);
     }
 
     keys() {

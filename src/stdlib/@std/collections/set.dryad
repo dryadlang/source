@@ -2,17 +2,37 @@
 // Unique value collection backed by Map
 
 import { Map } from "@std/collections/map";
-import { IEnumerable } from "@std/core/enumerable";
+import { ArrayIterator } from "@std/core/iterable";
+import { IIterable } from "@std/core/iterable";
+import { ICountable } from "@std/collections/contracts";
 
-class Set implements IEnumerable {
+class Set implements ICountable, IIterable {
     constructor() {
         this._map = new Map();
     }
 
+    count: number {
+        get {
+            return this._map.size;
+        }
+    }
+
+    // Same as count (the original name).
     size: number {
         get {
             return this._map.size;
         }
+    }
+
+    // An IIterator over the values, in insertion order.
+    iterator() {
+        let values = [];
+        let i = 0;
+        while (i < this._map._size) {
+            __runtime_array_push(values, __runtime_object_get(this._map._entries[i], "key"));
+            i = i + 1;
+        }
+        return new ArrayIterator(values);
     }
 
     add(item) {

@@ -1,0 +1,45 @@
+// @std/core/iterable.dryad
+// Iteration contracts: IIterable (a source of values) and IIterator (a
+// cursor over them), plus ArrayIterator for implementing them over arrays.
+
+import { IEnumerable } from "@std/core/enumerable";
+
+// A cursor: hasNext() says whether next() has a value to return.
+interface IIterator {
+    hasNext();
+    next();
+}
+
+// Anything whose values can be visited, with a callback or a cursor.
+// (Extends the older IEnumerable, so `instanceof IEnumerable` still holds.)
+interface IIterable extends IEnumerable {
+    forEach(callback);
+    iterator();
+}
+
+// An IIterator over the first `count` values of an array (a snapshot: later
+// changes to the source collection are not seen).
+class ArrayIterator implements IIterator {
+    constructor(items, count = -1) {
+        this._items = items;
+        this._index = 0;
+        this._count = count;
+        if (count < 0) {
+            this._count = __runtime_array_length(items);
+        }
+    }
+
+    hasNext() {
+        return this._index < this._count;
+    }
+
+    // The next value, or null once the iterator is exhausted.
+    next() {
+        if (this._index >= this._count) {
+            return null;
+        }
+        let value = this._items[this._index];
+        this._index = this._index + 1;
+        return value;
+    }
+}

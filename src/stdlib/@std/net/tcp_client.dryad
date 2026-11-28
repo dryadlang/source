@@ -8,9 +8,9 @@ import {
     NetworkStream_fromSocket
 } from "@std/net/network_stream";
 import { SocketException } from "@std/core/exceptions";
-import { IDisposable } from "@std/core/disposable";
+import { IResource } from "@std/core/resource";
 
-class TcpClient implements IDisposable {
+class TcpClient implements IResource {
     constructor() {
         this._socket = null;
         this._lastError = null;

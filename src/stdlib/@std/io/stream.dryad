@@ -1,9 +1,9 @@
 // @std/io/stream.dryad
 // Abstract Stream API for sequential I/O
 
-import { IDisposable } from "@std/core/disposable";
+import { IResource } from "@std/core/resource";
 
-abstract class Stream implements IDisposable {
+abstract class Stream implements IResource {
     abstract readonly canRead: boolean;
     abstract readonly canWrite: boolean;
     abstract readonly canSeek: boolean;

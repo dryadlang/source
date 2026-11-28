@@ -1,12 +1,14 @@
 // @std/core/core
-// Barrel module: IDisposable, IEnumerable and the exception factories. Import from "@std/core".
+// Barrel module: the core contracts (IResource, IIterable, IIterator,
+// IEquivalent, IOrdered, IJsonValue), their helpers and the exception
+// factories. Import from "@std/core".
 
-import {
-    IDisposable
-} from "@std/core/disposable";
-import {
-    IEnumerable
-} from "@std/core/enumerable";
+import { IResource } from "@std/core/resource";
+import { IDisposable } from "@std/core/disposable";
+import { IEnumerable } from "@std/core/enumerable";
+import { IIterable, IIterator, ArrayIterator } from "@std/core/iterable";
+import { IEquivalent, IOrdered, Core_Equals, Core_Compare } from "@std/core/ordering";
+import { IJsonValue } from "@std/core/json_value";
 import {
     Exception,
     ArgumentException,

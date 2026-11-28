@@ -1,8 +1,10 @@
 // @std/collections/list.dryad
 // Dynamic array with bounds checking
 
-import { IEnumerable } from "@std/core/enumerable";
+import { ArrayIterator } from "@std/core/iterable";
+import { Core_Equals, Core_Compare } from "@std/core/ordering";
 import { IndexOutOfRangeException } from "@std/core/exceptions";
+import { ISequence } from "@std/collections/contracts";
 
 function _List_ensureIndex(list, index) {
     if (index < 0 || index >= list._count) {
@@ -18,7 +20,51 @@ function _List_ensureInsertIndex(list, index) {
     return null;
 }
 
-class List implements IEnumerable {
+// Stable merge sort of items[start .. end) into a new array, or an error
+// string from Core_Compare.
+function _List_mergeSort(items, start, end) {
+    if (end - start <= 1) {
+        let single = [];
+        if (end > start) {
+            __runtime_array_push(single, items[start]);
+        }
+        return single;
+    }
+    let mid = start + (end - start) / 2;
+    let left = _List_mergeSort(items, start, mid);
+    if (__runtime_value_kind(left) == "string") {
+        return left;
+    }
+    let right = _List_mergeSort(items, mid, end);
+    if (__runtime_value_kind(right) == "string") {
+        return right;
+    }
+    let merged = [];
+    let a = 0;
+    let b = 0;
+    let na = __runtime_array_length(left);
+    let nb = __runtime_array_length(right);
+    while (a < na || b < nb) {
+        let takeLeft = b >= nb;
+        if (a < na && b < nb) {
+            let order = Core_Compare(right[b], left[a]);
+            if (order[1] != null) {
+                return order[1];
+            }
+            takeLeft = order[0] >= 0;
+        }
+        if (takeLeft) {
+            __runtime_array_push(merged, left[a]);
+            a = a + 1;
+        } else {
+            __runtime_array_push(merged, right[b]);
+            b = b + 1;
+        }
+    }
+    return merged;
+}
+
+class List implements ISequence {
     constructor(capacity = 16) {
         this._items = [];
         this._count = 0;
@@ -131,15 +177,33 @@ class List implements IEnumerable {
         return this.indexOf(item) >= 0;
     }
 
+    // Position of the first value equal to `item` (Core_Equals, so
+    // IEquivalent values match by equals()), or -1.
     indexOf(item) {
         let i = 0;
         while (i < this._count) {
-            if (this._items[i] == item) {
+            if (Core_Equals(item, this._items[i])) {
                 return i;
             }
             i = i + 1;
         }
         return -1;
+    }
+
+    iterator() {
+        return new ArrayIterator(this._items, this._count);
+    }
+
+    // Sorts in place, stably, in Core_Compare order (numbers, strings,
+    // booleans, IOrdered values). Returns null, or an error string (and
+    // leaves the list unchanged) when two values cannot be compared.
+    sort() {
+        let sorted = _List_mergeSort(this._items, 0, this._count);
+        if (__runtime_value_kind(sorted) == "string") {
+            return sorted;
+        }
+        this._items = sorted;
+        return null;
     }
 
     forEach(callback) {

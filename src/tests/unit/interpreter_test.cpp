@@ -386,3 +386,142 @@ TEST(InterpreterTest, NativePrintFunction) {
     EXPECT_EQ(output, "Hello World\n");
 }
 
+
+// --- Control flow (break/continue/return are values, not C++ exceptions) ---
+
+static Value run_result(const std::string& source) {
+    Lexer lexer(source);
+    auto tokens = lexer.tokenize();
+    Parser parser(std::move(tokens));
+    auto program = parser.parse();
+    Interpreter interp;
+    interp.execute(program.get());
+    return interp.global_env()->get("result");
+}
+
+TEST(InterpreterControlFlowTest, ReturnFromNestedLoopsAndBlocks) {
+    Value v = run_result(R"(
+        function find(limit) {
+            let i = 0;
+            while (i < limit) {
+                let j = 0;
+                while (j < limit) {
+                    if (i * j == 12) {
+                        { return i * 100 + j; }
+                    }
+                    j = j + 1;
+                }
+                i = i + 1;
+            }
+            return -1;
+        }
+        let result = find(10);
+    )");
+    EXPECT_EQ(v.as_integer(), 206);
+}
+
+TEST(InterpreterControlFlowTest, BreakAndContinueOnlyAffectTheInnermostLoop) {
+    Value v = run_result(R"(
+        let result = 0;
+        let i = 0;
+        while (i < 5) {
+            i = i + 1;
+            if (i == 2) { continue; }
+            let j = 0;
+            while (true) {
+                j = j + 1;
+                if (j > 3) { break; }
+                result = result + 1;
+            }
+            if (i == 4) { break; }
+        }
+        result = result * 10 + i;
+    )");
+    EXPECT_EQ(v.as_integer(), 94);  // i = 1, 3, 4 each add 3; stops at i == 4
+}
+
+TEST(InterpreterControlFlowTest, ForContinueStillRunsTheIncrement) {
+    Value v = run_result(R"(
+        let result = 0;
+        for (let i = 0; i < 10; i = i + 1) {
+            if (i % 2 == 0) { continue; }
+            if (i > 7) { break; }
+            result = result + i;
+        }
+    )");
+    EXPECT_EQ(v.as_integer(), 1 + 3 + 5 + 7);
+}
+
+TEST(InterpreterControlFlowTest, ReturnInsideForInsideFunction) {
+    Value v = run_result(R"(
+        function firstOver(n) {
+            for (let i = 0; i < 100; i = i + 1) {
+                if (i * i > n) { return i; }
+            }
+            return null;
+        }
+        let result = firstOver(50) * 10 + firstOver(0);
+    )");
+    EXPECT_EQ(v.as_integer(), 81);
+}
+
+TEST(InterpreterControlFlowTest, BareReturnYieldsNullAndEndsTheBody) {
+    Value v = run_result(R"(
+        let result = 0;
+        function f() { result = 1; return; result = 2; }
+        let r = f();
+        if (r == null) { result = result + 10; }
+    )");
+    EXPECT_EQ(v.as_integer(), 11);
+}
+
+TEST(InterpreterControlFlowTest, ReturnInConstructorEndsItEarly) {
+    Value v = run_result(R"(
+        class Box {
+            constructor(x) {
+                this.x = x;
+                if (x > 0) { return; }
+                this.x = 0 - 1;
+            }
+        }
+        let result = new Box(5).x * 10 + new Box(0).x;
+    )");
+    EXPECT_EQ(v.as_integer(), 49);
+}
+
+TEST(InterpreterControlFlowTest, BreakInAFunctionDoesNotBreakTheCallersLoop) {
+    // A `break` with no loop around it used to unwind into the caller and
+    // silently break the caller's loop. It is now an error.
+    Lexer lexer(R"(
+        function f() { break; }
+        let i = 0;
+        while (i < 3) { f(); i = i + 1; }
+    )");
+    auto tokens = lexer.tokenize();
+    Parser parser(std::move(tokens));
+    auto program = parser.parse();
+    Interpreter interp;
+    try {
+        interp.execute(program.get());
+        FAIL() << "expected an error";
+    } catch (const DryadException& e) {
+        EXPECT_NE(std::string(e.what()).find("'break' outside of a loop"), std::string::npos);
+    }
+}
+
+TEST(InterpreterControlFlowTest, ContinueOutsideALoopIsAnError) {
+    Lexer lexer("function f() { continue; } f();");
+    auto tokens = lexer.tokenize();
+    Parser parser(std::move(tokens));
+    auto program = parser.parse();
+    Interpreter interp;
+    EXPECT_THROW(interp.execute(program.get()), DryadException);
+}
+
+TEST(InterpreterControlFlowTest, DeepRecursionReturnsValues) {
+    Value v = run_result(R"(
+        function sum(n) { if (n == 0) { return 0; } return n + sum(n - 1); }
+        let result = sum(200);
+    )");
+    EXPECT_EQ(v.as_integer(), 20100);
+}

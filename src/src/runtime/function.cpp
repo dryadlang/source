@@ -71,16 +71,17 @@ Value DryadFunction::call_interpreted(Interpreter* interp, const std::vector<Val
 
     interp->increment_call_depth();
     try {
-        interp->execute_block(declaration_->body->statements, function_env);
-    } catch (const ReturnException& ret) {
-        interp->decrement_call_depth();
-        interp->type_profiler().end_function();
-        interp->set_executing_class(previous_class);
-        interp->set_current_env(previous_env);
-        if (is_async) {
-            return PromiseRuntime::resolve(interp, ret.value);
+        Value returned;
+        if (interp->execute_function_body(declaration_->body->statements, function_env, returned)) {
+            interp->decrement_call_depth();
+            interp->type_profiler().end_function();
+            interp->set_executing_class(previous_class);
+            interp->set_current_env(previous_env);
+            if (is_async) {
+                return PromiseRuntime::resolve(interp, returned);
+            }
+            return returned;
         }
-        return ret.value;
     } catch (const DryadException&) {
         interp->decrement_call_depth();
         interp->type_profiler().end_function();

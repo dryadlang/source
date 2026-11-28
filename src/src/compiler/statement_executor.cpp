@@ -75,68 +75,60 @@ void validate_inheritance_chain(const std::string& class_name, const std::shared
 StatementExecutor::StatementExecutor(Interpreter* interpreter)
     : interpreter_(interpreter) {}
 
-void StatementExecutor::execute(Statement* stmt) {
+Flow StatementExecutor::execute(Statement* stmt) {
     switch (stmt->type) {
         case ASTNodeType::ExpressionStatement:
             execute_expression(static_cast<ExpressionStatement*>(stmt));
-            break;
-        
+            return Flow::Normal;
+
         case ASTNodeType::VariableDeclaration:
             execute_variable_declaration(static_cast<VariableDeclaration*>(stmt));
-            break;
-        
+            return Flow::Normal;
+
         case ASTNodeType::FunctionDeclaration:
             execute_function_declaration(static_cast<FunctionDeclaration*>(stmt));
-            break;
-        
+            return Flow::Normal;
+
         case ASTNodeType::ClassDeclaration:
             execute_class_declaration(static_cast<ClassDeclaration*>(stmt));
-            break;
+            return Flow::Normal;
 
         case ASTNodeType::InterfaceDeclaration:
             execute_interface_declaration(static_cast<InterfaceDeclaration*>(stmt));
-            break;
-        
+            return Flow::Normal;
+
         case ASTNodeType::BlockStatement:
-            execute_block_statement(static_cast<BlockStatement*>(stmt));
-            break;
-        
+            return execute_block_statement(static_cast<BlockStatement*>(stmt));
+
         case ASTNodeType::IfStatement:
-            execute_if(static_cast<IfStatement*>(stmt));
-            break;
-        
+            return execute_if(static_cast<IfStatement*>(stmt));
+
         case ASTNodeType::WhileStatement:
-            execute_while(static_cast<WhileStatement*>(stmt));
-            break;
+            return execute_while(static_cast<WhileStatement*>(stmt));
 
         case ASTNodeType::ForStatement:
-            execute_for(static_cast<ForStatement*>(stmt));
-            break;
+            return execute_for(static_cast<ForStatement*>(stmt));
 
         case ASTNodeType::BreakStatement:
-            execute_break(static_cast<BreakStatement*>(stmt));
-            break;
+            return Flow::Break;
 
         case ASTNodeType::ContinueStatement:
-            execute_continue(static_cast<ContinueStatement*>(stmt));
-            break;
-        
+            return Flow::Continue;
+
         case ASTNodeType::ReturnStatement:
-            execute_return(static_cast<ReturnStatement*>(stmt));
-            break;
+            return execute_return(static_cast<ReturnStatement*>(stmt));
 
         case ASTNodeType::ImportDeclaration:
             execute_import(static_cast<ImportDeclaration*>(stmt));
-            break;
+            return Flow::Normal;
 
         case ASTNodeType::ExportDeclaration:
             execute_export_from(static_cast<ExportFromDeclaration*>(stmt));
-            break;
+            return Flow::Normal;
 
         case ASTNodeType::CompileBlockStatement:
-            execute_compile_block(static_cast<CompileBlockStatement*>(stmt));
-            break;
-        
+            return execute_compile_block(static_cast<CompileBlockStatement*>(stmt));
+
         default:
             throw DryadException("Unknown statement type");
     }
@@ -160,102 +152,131 @@ void StatementExecutor::execute_function_declaration(FunctionDeclaration* stmt) 
     interpreter_->current_env()->define(stmt->name, Value(func));
 }
 
-void StatementExecutor::execute_block_statement(BlockStatement* stmt) {
+Flow StatementExecutor::execute_block_statement(BlockStatement* stmt) {
     auto block_env = std::make_shared<Environment>(interpreter_->current_env());
-    execute_block(stmt->statements, block_env);
+    return execute_block(stmt->statements, block_env);
 }
 
-void StatementExecutor::execute_block(const std::vector<std::unique_ptr<Statement>>& statements,
-                                     std::shared_ptr<Environment> env) {
+Flow StatementExecutor::execute_block(const std::vector<std::unique_ptr<Statement>>& statements,
+                                      std::shared_ptr<Environment> env) {
     auto previous = interpreter_->current_env();
     interpreter_->set_current_env(std::move(env));
-    
+
+    Flow flow = Flow::Normal;
     try {
         for (auto& statement : statements) {
-            execute(statement.get());
+            flow = execute(statement.get());
+            if (flow != Flow::Normal) {
+                break;
+            }
         }
     } catch (...) {
         interpreter_->set_current_env(previous);
         throw;
     }
-    
+
     interpreter_->set_current_env(previous);
+    return flow;
 }
 
-void StatementExecutor::execute_if(IfStatement* stmt) {
+namespace {
+
+// Branch-site ids for the type profiler. Built only while profiling a
+// function: formatting a string per executed `if` was measurable.
+std::string branch_site(const char* kind, const Statement* stmt) {
+    return std::string(kind) + "@" + std::to_string(stmt->location.line);
+}
+
+} // namespace
+
+Flow StatementExecutor::execute_if(IfStatement* stmt) {
     Value condition = interpreter_->evaluate(stmt->condition.get());
-    const std::string site = "if@" + std::to_string(stmt->location.line);
-    interpreter_->type_profiler().observe_branch(site, condition.is_truthy());
-
-    if (condition.is_truthy()) {
-        execute(stmt->then_branch.get());
-    } else if (stmt->else_branch) {
-        execute(stmt->else_branch.get());
+    const bool taken = condition.is_truthy();
+    auto& profiler = interpreter_->type_profiler();
+    if (profiler.active()) {
+        profiler.observe_branch(branch_site("if", stmt), taken);
     }
+
+    if (taken) {
+        return execute(stmt->then_branch.get());
+    }
+    if (stmt->else_branch) {
+        return execute(stmt->else_branch.get());
+    }
+    return Flow::Normal;
 }
 
-void StatementExecutor::execute_while(WhileStatement* stmt) {
-    const std::string site = "while@" + std::to_string(stmt->location.line);
+Flow StatementExecutor::execute_while(WhileStatement* stmt) {
+    auto& profiler = interpreter_->type_profiler();
+    std::string site;
     while (true) {
         Value condition = interpreter_->evaluate(stmt->condition.get());
-        interpreter_->type_profiler().observe_branch(site, condition.is_truthy());
-        if (!condition.is_truthy()) break;
-        
-        try {
-            execute(stmt->body.get());
-        } catch (const BreakException&) {
+        const bool taken = condition.is_truthy();
+        if (profiler.active()) {
+            if (site.empty()) {
+                site = branch_site("while", stmt);
+            }
+            profiler.observe_branch(site, taken);
+        }
+        if (!taken) {
             break;
-        } catch (const ContinueException&) {
-            continue;
+        }
+
+        const Flow flow = execute(stmt->body.get());
+        if (flow == Flow::Break) {
+            break;
+        }
+        if (flow == Flow::Return) {
+            return flow;
         }
     }
+    return Flow::Normal;
 }
 
-void StatementExecutor::execute_for(ForStatement* stmt) {
-    const std::string site = "for@" + std::to_string(stmt->location.line);
+Flow StatementExecutor::execute_for(ForStatement* stmt) {
+    auto& profiler = interpreter_->type_profiler();
+    std::string site;
     if (stmt->initializer) {
-        execute(stmt->initializer.get());
+        const Flow init = execute(stmt->initializer.get());
+        if (init != Flow::Normal) {
+            return init;
+        }
     }
     while (true) {
         if (stmt->condition) {
             Value condition = interpreter_->evaluate(stmt->condition.get());
-            interpreter_->type_profiler().observe_branch(site, condition.is_truthy());
-            if (!condition.is_truthy()) {
+            const bool taken = condition.is_truthy();
+            if (profiler.active()) {
+                if (site.empty()) {
+                    site = branch_site("for", stmt);
+                }
+                profiler.observe_branch(site, taken);
+            }
+            if (!taken) {
                 break;
             }
         }
-        try {
-            execute(stmt->body.get());
-        } catch (const BreakException&) {
+        const Flow flow = execute(stmt->body.get());
+        if (flow == Flow::Break) {
             break;
-        } catch (const ContinueException&) {
-            if (stmt->increment) {
-                interpreter_->evaluate(stmt->increment.get());
-            }
-            continue;
+        }
+        if (flow == Flow::Return) {
+            return flow;
         }
         if (stmt->increment) {
             interpreter_->evaluate(stmt->increment.get());
         }
     }
+    return Flow::Normal;
 }
 
-void StatementExecutor::execute_break(BreakStatement* stmt) {
-    (void)stmt;
-    throw BreakException();
-}
-
-void StatementExecutor::execute_continue(ContinueStatement* stmt) {
-    (void)stmt;
-    throw ContinueException();
-}
-
-void StatementExecutor::execute_return(ReturnStatement* stmt) {
+Flow StatementExecutor::execute_return(ReturnStatement* stmt) {
     Value value;
     if (stmt->value) {
         value = interpreter_->evaluate(stmt->value.get());
     }
-    throw ReturnException(value);
+    return_value_ = std::move(value);
+    return Flow::Return;
 }
 
 void StatementExecutor::execute_import(ImportDeclaration* stmt) {
@@ -266,12 +287,19 @@ void StatementExecutor::execute_export_from(ExportFromDeclaration* stmt) {
     interpreter_->module_loader().execute_export_from(stmt, interpreter_);
 }
 
-void StatementExecutor::execute_compile_block(CompileBlockStatement* stmt) {
+Flow StatementExecutor::execute_compile_block(CompileBlockStatement* stmt) {
     auto& engine = interpreter_->execution_engine();
     engine.push_scope_mode(stmt->mode);
     auto block_env = std::make_shared<Environment>(interpreter_->current_env());
-    execute_block(stmt->body->statements, block_env);
+    Flow flow = Flow::Normal;
+    try {
+        flow = execute_block(stmt->body->statements, block_env);
+    } catch (...) {
+        engine.pop_scope_mode();
+        throw;
+    }
     engine.pop_scope_mode();
+    return flow;
 }
 
 void StatementExecutor::execute_interface_declaration(InterfaceDeclaration* stmt) {

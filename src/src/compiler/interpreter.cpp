@@ -73,6 +73,8 @@ void Interpreter::setup_intrinsic_functions() {
         "syscall.open_read", "syscall.open_write", "syscall.open_append", "syscall.open_readwrite",
         "syscall.read_buffer", "syscall.write_buffer", "syscall.fstat", "syscall.fsync",
         "syscall.getpid", "syscall.getenv", "syscall.setenv", "syscall.sleep",
+        "syscall.unsetenv", "syscall.hasenv", "syscall.environ",
+        "syscall.script_path", "syscall.script_arguments",
         "syscall.thread_spawn", "syscall.thread_join", "syscall.thread_spawn_async",
         "syscall.set_nonblocking",
         "syscall.thread_pool_create", "syscall.thread_pool_destroy",
@@ -134,6 +136,11 @@ void Interpreter::set_library_paths(const std::vector<std::string>& paths) {
 
 void Interpreter::set_network_allowed(bool allowed) {
     IntrinsicsRegistry::instance().set_network_allowed(allowed);
+}
+
+void Interpreter::set_script_arguments(const std::string& script_path,
+                                       const std::vector<std::string>& arguments) {
+    IntrinsicsRegistry::instance().set_script_arguments(script_path, arguments);
 }
 
 void Interpreter::set_default_execution_mode(ExecutionMode mode) {

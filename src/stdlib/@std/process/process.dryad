@@ -1,0 +1,170 @@
+// @std/process/process.dryad
+// The running process: command-line arguments, environment variables, the
+// working directory, the process id and exit.
+//
+// Functions that can fail return an error string (or [value, error]), like
+// the rest of the stdlib. Process_Exit is the exception: it does not return.
+
+import { ArgumentException, DirectoryNotFoundException, IOException } from "@std/core/exceptions";
+import { Text_IndexOf, Text_Slice } from "@std/text";
+
+function _Process_NulChar() {
+    let h = __alloc_bytes(1);
+    __buffer_set(h, 0, 0);
+    let nul = __bytes_to_string(h, 0, 1);
+    __free_bytes(h);
+    return nul;
+}
+
+let _Process_Nul = _Process_NulChar();
+
+function _Process_Contains(text, needle) {
+    return Text_IndexOf(text, needle)[0] >= 0;
+}
+
+// A valid environment variable name: a non-empty string without '=' or NUL.
+// Returns null or an error.
+function _Process_CheckName(name) {
+    if (__runtime_value_kind(name) != "string") {
+        return ArgumentException("Environment variable name must be a string");
+    }
+    if (name == "") {
+        return ArgumentException("Environment variable name must not be empty");
+    }
+    if (_Process_Contains(name, "=") || _Process_Contains(name, _Process_Nul)) {
+        return ArgumentException("Environment variable name must not contain '=' or NUL");
+    }
+    return null;
+}
+
+// ---------------------------------------------------------------------------
+// Command line
+// ---------------------------------------------------------------------------
+
+// The arguments after the script path (`dryad app.dryad a b` -> ["a", "b"]).
+// A fresh array each call.
+function Process_Arguments() {
+    return __script_arguments();
+}
+
+// The script path as given on the command line ("" when Dryad is embedded).
+function Process_ScriptPath() {
+    return __script_path();
+}
+
+// ---------------------------------------------------------------------------
+// Environment
+// ---------------------------------------------------------------------------
+
+// The value of variable `name`, or null when it is not set.
+// Returns [value, error].
+function Process_GetEnv(name) {
+    let err = _Process_CheckName(name);
+    if (err != null) {
+        return [null, err];
+    }
+    if (!__hasenv(name)) {
+        return [null, null];
+    }
+    return [__getenv(name), null];
+}
+
+// Whether variable `name` is set (possibly to ""). Returns [bool, error].
+function Process_HasEnv(name) {
+    let err = _Process_CheckName(name);
+    if (err != null) {
+        return [false, err];
+    }
+    return [__hasenv(name), null];
+}
+
+// Sets variable `name` for this process and the processes it starts.
+// Returns null or an error.
+function Process_SetEnv(name, value) {
+    let err = _Process_CheckName(name);
+    if (err != null) {
+        return err;
+    }
+    if (__runtime_value_kind(value) != "string") {
+        return ArgumentException("Environment variable value must be a string");
+    }
+    if (_Process_Contains(value, _Process_Nul)) {
+        return ArgumentException("Environment variable value must not contain NUL");
+    }
+    if (__setenv(name, value) != 0) {
+        return IOException("Cannot set environment variable " + name);
+    }
+    return null;
+}
+
+// Removes variable `name` (no error when it was not set). Returns null or an
+// error.
+function Process_UnsetEnv(name) {
+    let err = _Process_CheckName(name);
+    if (err != null) {
+        return err;
+    }
+    if (__unsetenv(name) != 0) {
+        return IOException("Cannot unset environment variable " + name);
+    }
+    return null;
+}
+
+// Every variable, as an object from name to value.
+function Process_Environment() {
+    let result = __runtime_create_object();
+    let entries = __environ();
+    let i = 0;
+    while (i < __runtime_array_length(entries)) {
+        let entry = entries[i];
+        let eq = Text_IndexOf(entry, "=")[0];
+        // Entries without '=' are not valid environment strings; skip them.
+        if (eq > 0) {
+            let name = Text_Slice(entry, 0, eq)[0];
+            __runtime_object_set(result, name, Text_Slice(entry, eq + 1, __string_length(entry))[0]);
+        }
+        i = i + 1;
+    }
+    return result;
+}
+
+// ---------------------------------------------------------------------------
+// Working directory, id, exit
+// ---------------------------------------------------------------------------
+
+// The working directory. Returns [path, error].
+function Process_CurrentDirectory() {
+    let path = __getcwd();
+    if (path == "") {
+        return ["", IOException("Cannot read the current directory")];
+    }
+    return [path, null];
+}
+
+// Changes the working directory. Relative paths resolve from the current one.
+// Returns null or an error.
+function Process_ChangeDirectory(path) {
+    if (__runtime_value_kind(path) != "string" || path == "") {
+        return ArgumentException("Path must be a non-empty string");
+    }
+    if (__chdir(path) != 0) {
+        return DirectoryNotFoundException("Cannot change to directory: " + path);
+    }
+    return null;
+}
+
+// The operating system's id for this process.
+function Process_Id() {
+    return __getpid();
+}
+
+// Ends the process with exit status `code` (0 to 255). Output already
+// printed is flushed. Returns an error, without exiting, when `code` is not
+// such an integer.
+function Process_Exit(code = 0) {
+    if (__runtime_value_kind(code) != "integer" || code < 0 || code > 255) {
+        return ArgumentException("Exit code must be an integer from 0 to 255");
+    }
+    __exit(code);
+    return null;
+}

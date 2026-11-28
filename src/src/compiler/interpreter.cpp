@@ -75,6 +75,8 @@ void Interpreter::setup_intrinsic_functions() {
         "syscall.getpid", "syscall.getenv", "syscall.setenv", "syscall.sleep",
         "syscall.unsetenv", "syscall.hasenv", "syscall.environ",
         "syscall.script_path", "syscall.script_arguments",
+        "syscall.spawn", "syscall.pipe_read", "syscall.pipe_write", "syscall.poll",
+        "syscall.waitpid", "syscall.kill",
         "syscall.thread_spawn", "syscall.thread_join", "syscall.thread_spawn_async",
         "syscall.set_nonblocking",
         "syscall.thread_pool_create", "syscall.thread_pool_destroy",

@@ -83,6 +83,17 @@ TEST(ProcessTest, ExitEndsTheProcessWithItsStatus) {
     )"), 99);
 }
 
+TEST(ProcessTest, ChildProcessesRunInBothTiers) {
+    const std::string source = R"(
+        import { Process_Run } from "@std/process";
+        let r = Process_Run(["sh", "-c", "cat; echo done >&2; exit 4"], "piped in");
+        print(r[0].stdout + "|" + r[0].stderr + "|" + __int_to_string(r[0].exitCode));
+    )";
+    const std::string expected = "piped in|done\n|4\n";
+    EXPECT_EQ(run(source, ExecutionMode::Interpreter), expected);
+    EXPECT_EQ(run(source, ExecutionMode::Bytecode), expected);
+}
+
 TEST(ProcessTest, EnvironmentIsSharedWithTheHost) {
     ::setenv("DRYAD_PROCESS_HOST_VAR", "from host", 1);
     const std::string source = R"(

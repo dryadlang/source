@@ -32,6 +32,7 @@ public:
     void register_tls_intrinsics();
     void register_filesystem_intrinsics();
     void register_process_intrinsics();
+    void register_child_process_intrinsics();
     void register_memory_intrinsics();
     void register_string_intrinsics();
     void register_time_intrinsics();

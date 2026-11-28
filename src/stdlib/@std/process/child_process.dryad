@@ -1,0 +1,412 @@
+// @std/process/child_process.dryad
+// Starting other programs: Process_Run (run to completion, capture output)
+// and Process_Spawn (a ChildProcess to feed, wait for or signal).
+//
+// A command is an array: the program, then its arguments. No shell is
+// involved, so arguments need no quoting and cannot inject commands. The
+// program is looked up in PATH unless it contains a '/'.
+//
+// Pipes are serviced together: while writing input, available output is
+// read into memory, so a child that writes a lot before reading all its
+// input cannot deadlock against us.
+
+import {
+    ArgumentException,
+    InvalidOperationException,
+    IOException,
+    FileNotFoundException
+} from "@std/core/exceptions";
+import { IResource } from "@std/core/resource";
+import { Text_Join, Text_EndsWith } from "@std/text";
+import { _Process_CheckName, _Process_CheckCString } from "./internal";
+
+// Signals for ChildProcess.kill.
+let ProcessSignal = { Hangup: 1, Interrupt: 2, Kill: 9, Terminate: 15 };
+
+// How a child's stdin, stdout or stderr is connected: "pipe" (to this
+// process), "inherit" (this process's own stream) or "null" (/dev/null).
+let _Process_StreamModes = { "inherit": 0, "pipe": 1, "null": 2 };
+
+// poll() event bits.
+let _Process_Readable = 1;
+let _Process_Writable = 4;
+let _Process_ReadChunk = 65536;
+
+class ProcessOptions {
+    constructor() {
+        // Working directory of the child; null keeps this process's.
+        this.cwd = null;
+        // An object from name to value that replaces the environment; null
+        // passes this process's environment on.
+        this.env = null;
+        this.stdin = "pipe";
+        this.stdout = "pipe";
+        this.stderr = "pipe";
+    }
+}
+
+// How a child ended, and what it wrote to the streams that were piped
+// (null for a stream that was not).
+class ProcessResult {
+    constructor(exitCode, signal, stdout, stderr) {
+        // The exit status, or null when a signal ended the process.
+        this.exitCode = exitCode;
+        // The signal that ended the process, or null.
+        this.signal = signal;
+        this.stdout = stdout;
+        this.stderr = stderr;
+        this.success = exitCode == 0;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Argument checks
+// ---------------------------------------------------------------------------
+
+// Returns null or an error.
+function _Process_CheckCommand(command) {
+    if (__runtime_value_kind(command) != "array" || __runtime_array_length(command) == 0) {
+        return ArgumentException("command must be a non-empty array: [program, arguments...]");
+    }
+    let i = 0;
+    while (i < __runtime_array_length(command)) {
+        let err = _Process_CheckCString(command[i], "Each command element");
+        if (err != null) {
+            return err;
+        }
+        i = i + 1;
+    }
+    if (command[0] == "") {
+        return ArgumentException("The program name must not be empty");
+    }
+    return null;
+}
+
+// options.env as "NAME=value" strings. Returns [list, error].
+function _Process_EnvList(env) {
+    if (__runtime_value_kind(env) != "object") {
+        return [null, ArgumentException("options.env must be an object from name to value, or null")];
+    }
+    let names = __runtime_object_keys(env);
+    let list = [];
+    let i = 0;
+    while (i < __runtime_array_length(names)) {
+        let name = names[i];
+        let value = __runtime_object_get(env, name);
+        let err = _Process_CheckName(name);
+        if (err == null) {
+            err = _Process_CheckCString(value, "Environment variable value");
+        }
+        if (err != null) {
+            return [null, err];
+        }
+        __runtime_array_push(list, name + "=" + value);
+        i = i + 1;
+    }
+    return [list, null];
+}
+
+function _Process_StreamMode(mode, name) {
+    let code = null;
+    if (__runtime_value_kind(mode) == "string") {
+        code = _Process_StreamModes[mode];
+    }
+    if (code == null) {
+        return [0, ArgumentException("options." + name + " must be \"pipe\", \"inherit\" or \"null\"")];
+    }
+    return [code, null];
+}
+
+// The arguments of syscall.spawn after argv:
+// [env | null, cwd | null, stdinMode, stdoutMode, stderrMode].
+// Returns [settings, error].
+function _Process_SpawnSettings(options) {
+    if (options == null) {
+        options = new ProcessOptions();
+    }
+    if (!(options instanceof ProcessOptions)) {
+        return [null, ArgumentException("options must be a ProcessOptions or null")];
+    }
+    let env = null;
+    if (options.env != null) {
+        let list = _Process_EnvList(options.env);
+        if (list[1] != null) {
+            return list;
+        }
+        env = list[0];
+    }
+    if (options.cwd != null) {
+        let err = _Process_CheckCString(options.cwd, "options.cwd");
+        if (err != null) {
+            return [null, err];
+        }
+    }
+    let settings = [env, options.cwd];
+    let modes = [options.stdin, options.stdout, options.stderr];
+    let names = ["stdin", "stdout", "stderr"];
+    let i = 0;
+    while (i < 3) {
+        let mode = _Process_StreamMode(modes[i], names[i]);
+        if (mode[1] != null) {
+            return [null, mode[1]];
+        }
+        __runtime_array_push(settings, mode[0]);
+        i = i + 1;
+    }
+    return [settings, null];
+}
+
+// ---------------------------------------------------------------------------
+// ChildProcess
+// ---------------------------------------------------------------------------
+
+class ChildProcess implements IResource {
+    // From Process_Spawn. File descriptors are -1 for streams not piped.
+    constructor(pid, stdinFd, stdoutFd, stderrFd) {
+        this.pid = pid;
+        this._in = stdinFd;
+        this._out = stdoutFd;
+        this._err = stderrFd;
+        this._captureOut = stdoutFd >= 0;
+        this._captureErr = stderrFd >= 0;
+        this._outChunks = [];
+        this._errChunks = [];
+        // [finished, exitCode, signal] once the process has been reaped.
+        this._status = null;
+        this._result = null;
+    }
+
+    // Writes all of `text` (any bytes, NUL included) to the child's stdin.
+    // Output that arrives meanwhile is kept for wait(). Returns null or an
+    // error.
+    write(text) {
+        let err = null;
+        if (__runtime_value_kind(text) != "string") {
+            err = ArgumentException("text must be a string");
+        } else if (this._in < 0) {
+            err = InvalidOperationException("The child's stdin is not an open pipe");
+        }
+        if (err != null) {
+            return err;
+        }
+        return this._pump(text);
+    }
+
+    // Closes the child's stdin, so it reads end of file. Idempotent.
+    closeInput() {
+        this._in = _Process_Close(this._in);
+        return null;
+    }
+
+    // Whether the process has ended (it is reaped then; wait() still returns
+    // its result and output).
+    hasExited() {
+        if (this._status == null) {
+            let status = __waitpid(this.pid, false);
+            if (__runtime_value_kind(status) == "array" && status[0]) {
+                this._status = status;
+            }
+        }
+        return this._status != null;
+    }
+
+    // Sends `signal` (ProcessSignal.Terminate by default). Returns null or an
+    // error.
+    kill(signal = 15) {
+        if (__runtime_value_kind(signal) != "integer" || signal < 1 || signal > 64) {
+            return ArgumentException("signal must be an integer from 1 to 64");
+        }
+        if (this.hasExited()) {
+            return InvalidOperationException("The process has already exited");
+        }
+        if (__kill(this.pid, signal) != 0) {
+            return IOException("Cannot signal process " + __int_to_string(this.pid));
+        }
+        return null;
+    }
+
+    // Closes stdin, reads the remaining output and waits for the process to
+    // end. Returns [ProcessResult, error]; later calls return the same result.
+    wait() {
+        if (this._result != null) {
+            return [this._result, null];
+        }
+        this.closeInput();
+        let err = this._pump(null);
+        if (err == null && this._status == null) {
+            let status = __waitpid(this.pid, true);
+            if (__runtime_value_kind(status) == "string") {
+                err = IOException(status);
+            } else {
+                this._status = status;
+            }
+        }
+        if (err != null) {
+            return [null, err];
+        }
+        this._result = new ProcessResult(this._status[1], this._status[2],
+            _Process_Collected(this._captureOut, this._outChunks),
+            _Process_Collected(this._captureErr, this._errChunks));
+        return [this._result, null];
+    }
+
+    // Closes the pipes. It does not stop the process; wait() first to reap it.
+    dispose() {
+        this.closeInput();
+        this._out = _Process_Close(this._out);
+        this._err = _Process_Close(this._err);
+        return null;
+    }
+
+    // Services the pipes until `input` is fully written, or with input null
+    // until stdout and stderr reach end of file. Returns null or an error.
+    _pump(input) {
+        let offset = 0;
+        let total = 0;
+        if (input != null) {
+            total = __string_length(input);
+        }
+        while (true) {
+            let writing = input != null && offset < total;
+            if (input != null && !writing) {
+                return null;
+            }
+            if (input == null && this._out < 0 && this._err < 0) {
+                return null;
+            }
+            let fds = [];
+            let events = [];
+            if (writing) {
+                __runtime_array_push(fds, this._in);
+                __runtime_array_push(events, _Process_Writable);
+            }
+            _Process_Watch(fds, events, this._out);
+            _Process_Watch(fds, events, this._err);
+            let ready = __poll(fds, events, 0 - 1);
+            if (__runtime_value_kind(ready) != "array") {
+                return IOException("poll failed while talking to the child process");
+            }
+            let k = 0;
+            if (writing) {
+                if (ready[0] != 0) {
+                    let written = __pipe_write(this._in, input, offset);
+                    if (written < 0) {
+                        this.closeInput();
+                        return IOException("The child process closed its stdin");
+                    }
+                    offset = offset + written;
+                }
+                k = 1;
+            }
+            if (this._out >= 0) {
+                if (ready[k] != 0) {
+                    this._out = _Process_ReadInto(this._out, this._outChunks);
+                }
+                k = k + 1;
+            }
+            if (this._err >= 0 && ready[k] != 0) {
+                this._err = _Process_ReadInto(this._err, this._errChunks);
+            }
+        }
+    }
+}
+
+function _Process_Watch(fds, events, fd) {
+    if (fd >= 0) {
+        __runtime_array_push(fds, fd);
+        __runtime_array_push(events, _Process_Readable);
+    }
+    return null;
+}
+
+// Reads what is available from `fd` into `chunks`. Returns the fd, or -1
+// once it reached end of file (or failed) and was closed.
+function _Process_ReadInto(fd, chunks) {
+    let data = __pipe_read(fd, _Process_ReadChunk);
+    if (data == null) {
+        return fd;
+    }
+    if (__runtime_value_kind(data) != "string" || data == "") {
+        return _Process_Close(fd);
+    }
+    __runtime_array_push(chunks, data);
+    return fd;
+}
+
+// Closes `fd` if open. Returns -1, the value for "closed".
+function _Process_Close(fd) {
+    if (fd >= 0) {
+        __close(fd);
+    }
+    return 0 - 1;
+}
+
+function _Process_Collected(captured, chunks) {
+    if (!captured) {
+        return null;
+    }
+    return Text_Join(chunks, "")[0];
+}
+
+// ---------------------------------------------------------------------------
+// Entry points
+// ---------------------------------------------------------------------------
+
+// Starts `command` ([program, arguments...]). Returns [ChildProcess, error].
+function Process_Spawn(command, options = null) {
+    let err = _Process_CheckCommand(command);
+    if (err != null) {
+        return [null, err];
+    }
+    let settings = _Process_SpawnSettings(options);
+    if (settings[1] != null) {
+        return settings;
+    }
+    let s = settings[0];
+    let started = __spawn(command, s[0], s[1], s[2], s[3], s[4]);
+    if (__runtime_value_kind(started) == "string") {
+        return [null, _Process_StartError(command[0], started)];
+    }
+    return [new ChildProcess(started[0], started[1], started[2], started[3]), null];
+}
+
+// syscall.spawn reports "<program>: <strerror>".
+function _Process_StartError(program, reason) {
+    if (Text_EndsWith(reason, "No such file or directory")[0]) {
+        return FileNotFoundException("Cannot start '" + program + "': no such program");
+    }
+    return IOException("Cannot start '" + program + "': " + reason);
+}
+
+// Runs `command` to completion: writes `input` (a string, or null for none)
+// to its stdin and captures stdout and stderr. A failing exit status is not
+// an error: check result.success or result.exitCode. Input the child does
+// not read before exiting is discarded.
+// Returns [ProcessResult, error].
+function Process_Run(command, input = null, options = null) {
+    if (input != null) {
+        let err = null;
+        if (__runtime_value_kind(input) != "string") {
+            err = ArgumentException("input must be a string");
+        }
+        if (err == null && options != null && options instanceof ProcessOptions && options.stdin != "pipe") {
+            err = ArgumentException("input needs options.stdin = \"pipe\"");
+        }
+        if (err != null) {
+            return [null, err];
+        }
+    }
+    let spawned = Process_Spawn(command, options);
+    if (spawned[1] != null) {
+        return spawned;
+    }
+    let child = spawned[0];
+    if (input != null) {
+        // The only failure left is the child closing its stdin early, which
+        // is the child's choice; wait() reports anything else.
+        child.write(input);
+    }
+    let result = child.wait();
+    child.dispose();
+    return result;
+}

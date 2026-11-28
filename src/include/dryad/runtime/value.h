@@ -76,6 +76,10 @@ public:
     bool object_has(const std::string& key) const;
     std::vector<std::string> object_keys() const;
     
+    // `==` semantics: same type, and equal value for null/boolean/number/
+    // string; the same reference for array/object/function/class/instance.
+    bool equals(const Value& other) const;
+
     bool is_truthy() const;
     std::string to_string() const;
     

@@ -44,6 +44,8 @@ function _HttpClient_isStream(value) {
 class HttpClient {
     constructor() {
         this._lastError = null;
+        // TlsOptions for https:// (null: verify against the system's CAs).
+        this.tlsOptions = null;
     }
 
     send(request) {
@@ -71,7 +73,7 @@ class HttpClient {
 
         let stream = null;
         if (scheme == "https") {
-            stream = TlsStream_Connect(client._socket._fd, host);
+            stream = TlsStream_Connect(client._socket._fd, host, this.tlsOptions);
         } else {
             stream = client.getStream();
         }

@@ -295,6 +295,7 @@ if(DRYAD_BUILD_TESTS)
         tests/integration/net_http_smoke_test.cpp
         tests/integration/udp_echo_test.cpp
         tests/integration/http_client_test.cpp
+        tests/integration/tls_verification_test.cpp
         tests/integration/async_workflow_test.cpp
         tests/integration/cli_test.cpp
     )

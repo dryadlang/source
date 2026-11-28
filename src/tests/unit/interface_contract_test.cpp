@@ -146,3 +146,19 @@ TEST(InterfaceContractTest, InterfacesCannotBeInstantiated) {
     EXPECT_NE(error_of("interface IA { a(); }\nlet x = new IA();").find("Cannot instantiate interface: IA"),
               std::string::npos);
 }
+
+TEST(InterfaceContractTest, InterfaceMethodsMayUseContextualKeywordNames) {
+    EXPECT_TRUE(run_and_get(R"(
+        interface IKeyed { get(key); set(key, value); delete(key); readonly count: number; }
+        class Box implements IKeyed {
+            constructor() { this._v = null; }
+            count: number { get { return 1; } }
+            get(key) { return this._v; }
+            set(key, value) { this._v = value; return null; }
+            delete(key) { return true; }
+        }
+        let b = new Box();
+        b.set("k", 7);
+        let result = b.get("k") == 7 && b instanceof IKeyed && b.count == 1;
+    )", "result").as_boolean());
+}

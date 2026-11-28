@@ -63,6 +63,7 @@ target_include_directories(dryad_common PUBLIC include)
 # Runtime library
 add_library(dryad_runtime STATIC
     src/runtime/value.cpp
+    src/runtime/element_access.cpp
     src/runtime/gc.cpp
     src/runtime/intrinsics.cpp
     src/runtime/intrinsics_registry.cpp

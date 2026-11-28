@@ -1,0 +1,140 @@
+// @std/text/search.dryad
+// Searching and comparing: IndexOf, LastIndexOf, Includes, StartsWith,
+// EndsWith, Equals, Compare. All byte-wise.
+
+import {
+    _Text_CheckString, _Text_Bytes, _Text_MatchesAt, _Text_Find, _Text_FindLast
+} from "@std/text/internal";
+
+// Checks two string arguments; returns the first error or null.
+function _Text_CheckPair(a, aName, b, bName) {
+    let err = _Text_CheckString(a, aName);
+    if (err == null) {
+        err = _Text_CheckString(b, bName);
+    }
+    return err;
+}
+
+// Index of the first (or last) occurrence of `needle` in `text`, or -1.
+function _Text_Locate(text, needle, last) {
+    let hay = _Text_Bytes(text);
+    let pattern = _Text_Bytes(needle);
+    let hayLen = __string_length(text);
+    let nlen = __string_length(needle);
+    let index = 0;
+    if (last) {
+        index = _Text_FindLast(hay, hayLen, pattern, nlen);
+    } else {
+        index = _Text_Find(hay, hayLen, pattern, nlen, 0);
+    }
+    __free_bytes(hay);
+    __free_bytes(pattern);
+    return index;
+}
+
+// Whether `part` occurs in `text` at byte `pos` (false when out of range).
+function _Text_OccursAt(text, part, pos) {
+    let plen = __string_length(part);
+    if (pos < 0 || pos + plen > __string_length(text)) {
+        return false;
+    }
+    let hay = _Text_Bytes(text);
+    let pattern = _Text_Bytes(part);
+    let ok = _Text_MatchesAt(hay, pos, pattern, plen);
+    __free_bytes(hay);
+    __free_bytes(pattern);
+    return ok;
+}
+
+// Byte index of the first `needle` in `text`, or -1. Returns [int, error].
+function Text_IndexOf(text, needle) {
+    let err = _Text_CheckPair(text, "text", needle, "needle");
+    if (err != null) {
+        return [0 - 1, err];
+    }
+    return [_Text_Locate(text, needle, false), null];
+}
+
+// Byte index of the last `needle` in `text`, or -1. Returns [int, error].
+function Text_LastIndexOf(text, needle) {
+    let err = _Text_CheckPair(text, "text", needle, "needle");
+    if (err != null) {
+        return [0 - 1, err];
+    }
+    return [_Text_Locate(text, needle, true), null];
+}
+
+function Text_Includes(text, needle) {
+    let r = Text_IndexOf(text, needle);
+    if (r[1] != null) {
+        return [false, r[1]];
+    }
+    return [r[0] >= 0, null];
+}
+
+function Text_StartsWith(text, prefix) {
+    let err = _Text_CheckPair(text, "text", prefix, "prefix");
+    if (err != null) {
+        return [false, err];
+    }
+    return [_Text_OccursAt(text, prefix, 0), null];
+}
+
+function Text_EndsWith(text, suffix) {
+    let err = _Text_CheckPair(text, "text", suffix, "suffix");
+    if (err != null) {
+        return [false, err];
+    }
+    return [_Text_OccursAt(text, suffix, __string_length(text) - __string_length(suffix)), null];
+}
+
+// Byte-wise equality. Returns [bool, error].
+function Text_Equals(a, b) {
+    let err = _Text_CheckPair(a, "a", b, "b");
+    if (err != null) {
+        return [false, err];
+    }
+    return [a == b, null];
+}
+
+// Byte-wise ordering: -1, 0 or 1. Returns [int, error].
+function Text_Compare(a, b) {
+    let err = _Text_CheckPair(a, "a", b, "b");
+    if (err != null) {
+        return [0, err];
+    }
+    return [_Text_CompareBytes(a, b), null];
+}
+
+// -1, 0 or 1 comparing the bytes of two strings (unsigned, shorter prefix
+// first). No validation.
+function _Text_CompareBytes(a, b) {
+    if (a == b) {
+        return 0;
+    }
+    let na = __string_length(a);
+    let nb = __string_length(b);
+    let ha = _Text_Bytes(a);
+    let hb = _Text_Bytes(b);
+    let result = 0;
+    let i = 0;
+    while (result == 0 && i < na && i < nb) {
+        let x = __buffer_get(ha, i);
+        let y = __buffer_get(hb, i);
+        if (x < y) {
+            result = 0 - 1;
+        } else if (x > y) {
+            result = 1;
+        }
+        i = i + 1;
+    }
+    __free_bytes(ha);
+    __free_bytes(hb);
+    if (result != 0) {
+        return result;
+    }
+    if (na < nb) {
+        return 0 - 1;
+    }
+    return 1;
+}

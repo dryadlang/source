@@ -1,0 +1,76 @@
+// @std/text/access.dryad
+// Length and byte-indexed access: Length, CharAt, Slice, Substring.
+
+import { ArgumentOutOfRangeException } from "@std/core/exceptions";
+import { _Text_CheckString, _Text_CheckInteger, _Text_Bytes, _Text_Range } from "@std/text/internal";
+
+// Bytes [start, end) of `text`, for a range already checked.
+function _Text_Cut(text, start, end) {
+    if (start == end) {
+        return "";
+    }
+    let handle = _Text_Bytes(text);
+    let result = _Text_Range(handle, start, end);
+    __free_bytes(handle);
+    return result;
+}
+
+// Length of `text` in bytes. Returns [int, error].
+function Text_Length(text) {
+    let err = _Text_CheckString(text, "text");
+    if (err != null) {
+        return [0, err];
+    }
+    return [__string_length(text), null];
+}
+
+// The single byte at `index`, as a string. Returns [string, error].
+function Text_CharAt(text, index) {
+    let err = _Text_CheckString(text, "text");
+    if (err == null) {
+        err = _Text_CheckInteger(index, "Byte index");
+    }
+    if (err == null && (index < 0 || index >= __string_length(text))) {
+        err = ArgumentOutOfRangeException("Byte index out of range");
+    }
+    if (err != null) {
+        return ["", err];
+    }
+    return [_Text_Cut(text, index, index + 1), null];
+}
+
+// Bytes [start, end) of `text`. Returns [string, error].
+function Text_Slice(text, start, end) {
+    let err = _Text_CheckString(text, "text");
+    if (err == null) {
+        err = _Text_CheckInteger(start, "start");
+    }
+    if (err == null) {
+        err = _Text_CheckInteger(end, "end");
+    }
+    if (err == null && (start < 0 || end < start || end > __string_length(text))) {
+        err = ArgumentOutOfRangeException("Slice range out of bounds");
+    }
+    if (err != null) {
+        return ["", err];
+    }
+    return [_Text_Cut(text, start, end), null];
+}
+
+// `count` bytes of `text` from `start`. Returns [string, error].
+function Text_Substring(text, start, count) {
+    let err = _Text_CheckString(text, "text");
+    if (err == null) {
+        err = _Text_CheckInteger(start, "start");
+    }
+    if (err == null) {
+        err = _Text_CheckInteger(count, "count");
+    }
+    if (err == null && (start < 0 || count < 0 || count > __string_length(text) - start)) {
+        err = ArgumentOutOfRangeException("Substring range out of bounds");
+    }
+    if (err != null) {
+        return ["", err];
+    }
+    return [_Text_Cut(text, start, start + count), null];
+}

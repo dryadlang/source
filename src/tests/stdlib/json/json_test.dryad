@@ -1,0 +1,228 @@
+// @auto-test
+// @std/json: parsing (values, numbers, strings, errors with positions),
+// serialization (sorted keys, escapes, shortest floats, pretty printing,
+// toJson), round trips and the nesting limit.
+
+import { Json_Parse, Json_Stringify, Json_StringifyPretty, Json_IsValid } from "@std/json";
+import { Text_FormatFloatShortest } from "@std/text";
+
+function show(value) {
+    let kind = __runtime_value_kind(value);
+    if (kind == "string") {
+        return "\"" + value + "\"";
+    }
+    if (kind == "float") {
+        let text = Text_FormatFloatShortest(value);
+        if (text[1] != null) {
+            return "<non-finite float>";
+        }
+        return text[0];
+    }
+    if (kind == "integer") {
+        return __int_to_string(value);
+    }
+    if (kind == "boolean") {
+        if (value) {
+            return "true";
+        }
+        return "false";
+    }
+    if (kind == "null") {
+        return "null";
+    }
+    return "<" + kind + ">";
+}
+
+function all(checks) {
+    let i = 0;
+    while (i < __runtime_array_length(checks)) {
+        let check = checks[i];
+        if (__runtime_value_kind(check[1]) != __runtime_value_kind(check[2]) || check[1] != check[2]) {
+            return check[0] + ": expected " + show(check[2]) + ", got " + show(check[1]);
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Parses `text` and writes it back compactly ("error: ..." on failure).
+function reformat(text) {
+    let parsed = Json_Parse(text);
+    if (parsed[1] != null) {
+        return "error: " + parsed[1];
+    }
+    let written = Json_Stringify(parsed[0]);
+    if (written[1] != null) {
+        return "error: " + written[1];
+    }
+    return written[0];
+}
+
+function parseError(text) {
+    return Json_Parse(text)[1];
+}
+
+function test_parse_scalars() {
+    return all([
+        ["null", Json_Parse("null")[0], null],
+        ["true", Json_Parse(" true ")[0], true],
+        ["false", Json_Parse("false")[0], false],
+        ["string", Json_Parse("\"abc\"")[0], "abc"],
+        ["integer", Json_Parse("-42")[0], 0 - 42],
+        ["minus zero is an integer", Json_Parse("-0")[0], 0],
+        ["fraction", Json_Parse("2.5")[0], 2.5],
+        ["exponent makes a float", Json_Parse("1e2")[0], 100.0],
+        ["int64 max", Json_Parse("9223372036854775807")[0], 9223372036854775807],
+        ["int64 min", Json_Parse("-9223372036854775808")[0], 0 - 9223372036854775807 - 1],
+        ["beyond int64 becomes a float", Json_Parse("9223372036854775808")[0], 9223372036854775808.0],
+        ["correctly rounded", Json_Parse("0.1")[0], 0.1],
+        ["underflow", Json_Parse("1e-400")[0], 0.0]
+    ]);
+}
+
+function test_parse_containers() {
+    let doc = Json_Parse("{\"name\": \"dryad\", \"list\": [1, 2.5, true, null], \"nested\": {\"a\": []}}");
+    if (doc[1] != null) {
+        return doc[1];
+    }
+    let value = doc[0];
+    return all([
+        ["object member", value.name, "dryad"],
+        ["array length", __runtime_array_length(value.list), 4],
+        ["array item", value.list[1], 2.5],
+        ["nested empty array", __runtime_array_length(value.nested.a), 0],
+        ["empty object", __runtime_array_length(__runtime_object_keys(Json_Parse("{ }")[0])), 0],
+        ["duplicate keys keep the last", Json_Parse("{\"a\":1,\"a\":2}")[0].a, 2],
+        ["whitespace everywhere", reformat(" \t\r\n[ 1 , { \"k\" : 2 } ] \n"), "[1,{\"k\":2}]"]
+    ]);
+}
+
+function test_parse_strings() {
+    return all([
+        ["simple escapes", Json_Parse("\"\\\"\\\\\\/\\n\\t\\r\"")[0], "\"\\/\n\t\r"],
+        ["\\u escape", Json_Parse("\"\\u00e9\"")[0], "é"],
+        ["surrogate pair", Json_Parse("\"\\ud83d\\ude00\"")[0], "😀"],
+        ["raw UTF-8", Json_Parse("\"héllo 日本\"")[0], "héllo 日本"],
+        ["escape between runs", Json_Parse("\"ab\\ncd\"")[0], "ab\ncd"]
+    ]);
+}
+
+function test_parse_errors_report_line_and_column() {
+    return all([
+        ["empty", parseError(""), "JSON parse error: Unexpected end of input at line 1, column 1"],
+        ["trailing comma", parseError("[1, 2,]"), "JSON parse error: Unexpected ']' at line 1, column 7"],
+        ["missing colon", parseError("{\"a\" 1}"), "JSON parse error: Expected ':' at line 1, column 6"],
+        ["unquoted key", parseError("{a:1}"), "JSON parse error: Expected a string key at line 1, column 2"],
+        ["leading zero", parseError("01"), "JSON parse error: Leading zeros are not allowed at line 1, column 2"],
+        ["bare fraction", parseError("1."), "JSON parse error: Expected a digit after the decimal point at line 1, column 3"],
+        ["bare exponent", parseError("1e"), "JSON parse error: Expected a digit in the exponent at line 1, column 3"],
+        ["overflow", parseError("1e400"), "JSON parse error: Number out of range at line 1, column 1"],
+        ["bad literal", parseError("tru"), "JSON parse error: Invalid literal at line 1, column 1"],
+        ["unterminated string", parseError("\"abc"), "JSON parse error: Unterminated string at line 1, column 5"],
+        ["unterminated array", parseError("[1"), "JSON parse error: Unterminated array at line 1, column 3"],
+        ["unterminated object", parseError("{\"a\":1"), "JSON parse error: Unterminated object at line 1, column 7"],
+        ["missing separator", parseError("[1 2]"), "JSON parse error: Expected ',' or ']' at line 1, column 4"],
+        ["control character", parseError("\"a\tb\""), "JSON parse error: Control character in string at line 1, column 3"],
+        ["invalid escape", parseError("\"\\x\""), "JSON parse error: Invalid escape at line 1, column 3"],
+        ["bad \\u", parseError("\"\\uZZZZ\""), "JSON parse error: Invalid \\u escape at line 1, column 4"],
+        ["lone high surrogate", parseError("\"\\ud800\""), "JSON parse error: Unpaired surrogate in \\u escape at line 1, column 8"],
+        ["lone low surrogate", parseError("\"\\udc00\""), "JSON parse error: Unpaired surrogate in \\u escape at line 1, column 8"],
+        ["trailing text, second line", parseError("[1]\n  x"), "JSON parse error: Unexpected 'x' after the value at line 2, column 3"],
+        ["not a string", Json_Parse(5)[1], "JSON parse error: text must be a string"],
+        ["IsValid true", Json_IsValid(" {} "), true],
+        ["IsValid false", Json_IsValid("{"), false]
+    ]);
+}
+
+class Point {
+    constructor(x, y) {
+        this.x = x;
+        this.y = y;
+    }
+
+    toJson() {
+        return [this.x, this.y];
+    }
+}
+
+class NoJson {
+    constructor() {
+        this.z = 1;
+    }
+}
+
+function helper() {
+    return 1;
+}
+
+function test_stringify() {
+    let obj = __runtime_create_object();
+    obj.b = 1;
+    obj.a = "x";
+    obj.B = [true, null];
+    return all([
+        ["keys in byte order", Json_Stringify(obj)[0], "{\"B\":[true,null],\"a\":\"x\",\"b\":1}"],
+        ["integers stay integers", Json_Stringify([1, 0 - 2])[0], "[1,-2]"],
+        ["integral floats keep .0", Json_Stringify([100.0, 0.5])[0], "[100.0,0.5]"],
+        ["shortest float", Json_Stringify(0.1 + 0.2)[0], "0.30000000000000004"],
+        ["escapes", Json_Stringify("q\"\\\n\t" + Text_FormatFloatShortest(1.0)[0])[0], "\"q\\\"\\\\\\n\\t1.0\""],
+        ["control characters as \\u00XX", Json_Stringify(Json_Parse("\"\\u0001\\u001f\"")[0])[0], "\"\\u0001\\u001f\""],
+        ["UTF-8 written as is", Json_Stringify("é😀")[0], "\"é😀\""],
+        ["empty containers", Json_Stringify([[], __runtime_create_object()])[0], "[[],{}]"],
+        ["toJson", Json_Stringify(new Point(1, 2))[0], "[1,2]"],
+        ["NaN", Json_Stringify(0.0 / 0.0)[1], "JSON stringify error: NaN and infinities have no JSON form"],
+        ["infinity", Json_Stringify([1.0 / 0.0])[1], "JSON stringify error: NaN and infinities have no JSON form"],
+        ["instance without toJson", Json_Stringify(new NoJson())[1], "JSON stringify error: class instances need a toJson() method"],
+        ["function", Json_Stringify(helper)[1], "JSON stringify error: cannot serialize a function"]
+    ]);
+}
+
+function test_stringify_pretty() {
+    let obj = __runtime_create_object();
+    obj.list = [1, [], 2];
+    obj.name = "d";
+    return all([
+        ["two spaces", Json_StringifyPretty(obj)[0], "{\n  \"list\": [\n    1,\n    [],\n    2\n  ],\n  \"name\": \"d\"\n}"],
+        ["tab", Json_StringifyPretty([1], "\t")[0], "[\n\t1\n]"],
+        ["zero is compact", Json_StringifyPretty(obj, 0)[0], Json_Stringify(obj)[0]],
+        ["scalar", Json_StringifyPretty(5, 4)[0], "5"],
+        ["indent too large", Json_StringifyPretty(obj, 11)[1], "JSON stringify error: indent must be between 0 and 10"],
+        ["indent negative", Json_StringifyPretty(obj, 0 - 1)[1], "JSON stringify error: indent must be between 0 and 10"],
+        ["indent wrong type", Json_StringifyPretty(obj, 1.5)[1], "JSON stringify error: indent must be a number or a string"]
+    ]);
+}
+
+function test_round_trip() {
+    let text = "{\"a\":[1,2.5,-0.0,1e-7,123456789012345680000.0,\"s\",{\"t\":true,\"u\":null}],\"b\":{}}";
+    return all([
+        ["reformat", reformat(text), "{\"a\":[1,2.5,-0.0,1e-7,123456789012345680000.0,\"s\",{\"t\":true,\"u\":null}],\"b\":{}}"],
+        ["stable", reformat(reformat(text)), reformat(text)]
+    ]);
+}
+
+// Builds `depth` nested arrays as JSON text.
+function nested(depth) {
+    let open = "";
+    let close = "";
+    let i = 0;
+    while (i < depth) {
+        open = open + "[";
+        close = close + "]";
+        i = i + 1;
+    }
+    return open + "1" + close;
+}
+
+function test_nesting_limit() {
+    // The parser and writer keep their own stack, so nesting is not bounded
+    // by the interpreter's call depth (256).
+    let deep = Json_Parse(nested(400));
+    let cyclic = __runtime_create_object();
+    cyclic.self = cyclic;
+    return all([
+        ["400 levels parse", deep[1], null],
+        ["400 levels write", Json_Stringify(deep[0])[0], nested(400)],
+        ["513 levels", parseError(nested(513)), "JSON parse error: Nesting deeper than 512 levels at line 1, column 514"],
+        ["cycle", Json_Stringify(cyclic)[1], "JSON stringify error: nesting deeper than 512 levels (a cycle?)"]
+    ]);
+}

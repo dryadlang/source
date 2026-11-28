@@ -1,0 +1,293 @@
+// @std/text/float.dryad
+// Float parsing and formatting: ParseFloat, FormatFloat, FormatFloatShortest.
+// All three are exact (see @std/text/float_conv).
+
+import { ArgumentOutOfRangeException } from "@std/core/exceptions";
+import { _Text_CheckString, _Text_CheckInteger, _Text_Bytes, _Text_Concat } from "@std/text/internal";
+import { _FloatConv_decimalToFloat, _FloatConv_shortest, _FloatConv_fixedDigits } from "@std/text/float_conv";
+
+let _Text_DecimalNames = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+
+function _Text_IsFinite(value) {
+    let inf = 1.0 / 0.0;
+    return value == value && value != inf && value != 0.0 - inf;
+}
+
+// Error for a value that is not a finite float, or null.
+function _Text_CheckFiniteFloat(value) {
+    if (__runtime_value_kind(value) != "float") {
+        return ArgumentOutOfRangeException("value must be a float");
+    }
+    if (!_Text_IsFinite(value)) {
+        return ArgumentOutOfRangeException("value must be finite");
+    }
+    return null;
+}
+
+// ---------------------------------------------------------------------------
+// Parsing.
+// ---------------------------------------------------------------------------
+
+// Scanner state over the bytes of a decimal float literal.
+function _TextFloat_NewScan(handle, length) {
+    let scan = __runtime_create_object();
+    scan.handle = handle;
+    scan.length = length;
+    scan.pos = 0;
+    scan.digits = [];
+    scan.exp10 = 0;
+    scan.sawDigit = false;
+    return scan;
+}
+
+function _TextFloat_Peek(scan) {
+    if (scan.pos >= scan.length) {
+        return 0 - 1;
+    }
+    return __buffer_get(scan.handle, scan.pos);
+}
+
+// Consumes '+' or '-'; returns true for '-'.
+function _TextFloat_Sign(scan) {
+    let b = _TextFloat_Peek(scan);
+    if (b == 43 || b == 45) {
+        scan.pos = scan.pos + 1;
+    }
+    return b == 45;
+}
+
+// Consumes mantissa digits, keeping the significant ones. Fraction digits
+// lower the decimal exponent.
+function _TextFloat_MantissaDigits(scan, isFraction) {
+    let b = _TextFloat_Peek(scan);
+    while (b >= 48 && b <= 57) {
+        if (b != 48 || __runtime_array_length(scan.digits) > 0) {
+            __runtime_array_push(scan.digits, b - 48);
+        }
+        if (isFraction) {
+            scan.exp10 = scan.exp10 - 1;
+        }
+        scan.sawDigit = true;
+        scan.pos = scan.pos + 1;
+        b = _TextFloat_Peek(scan);
+    }
+    return null;
+}
+
+// Consumes an exponent ('e'/'E', optional sign, digits) if present. Returns
+// an error, or null.
+function _TextFloat_Exponent(scan) {
+    let b = _TextFloat_Peek(scan);
+    if (b != 101 && b != 69) {
+        return null;
+    }
+    scan.pos = scan.pos + 1;
+    let negative = _TextFloat_Sign(scan);
+    let count = 0;
+    let exp = 0;
+    b = _TextFloat_Peek(scan);
+    while (b >= 48 && b <= 57) {
+        // Larger exponents over/underflow anyway; stop growing.
+        if (exp < 100000) {
+            exp = exp * 10 + (b - 48);
+        }
+        count = count + 1;
+        scan.pos = scan.pos + 1;
+        b = _TextFloat_Peek(scan);
+    }
+    if (count == 0) {
+        return ArgumentOutOfRangeException("Exponent requires digits");
+    }
+    if (negative) {
+        scan.exp10 = scan.exp10 - exp;
+    } else {
+        scan.exp10 = scan.exp10 + exp;
+    }
+    return null;
+}
+
+// Value of the scanned literal, sign applied. Returns [float, error].
+function _TextFloat_Value(scan, negative) {
+    let value = _FloatConv_decimalToFloat(scan.digits, scan.exp10);
+    if (value == null) {
+        return [0.0, ArgumentOutOfRangeException("Float overflow")];
+    }
+    if (!negative) {
+        return [value, null];
+    }
+    if (value == 0.0) {
+        return [0.0 * (0.0 - 1.0), null];
+    }
+    return [0.0 - value, null];
+}
+
+function _TextFloat_Parse(scan) {
+    if (scan.length == 0) {
+        return [0.0, ArgumentOutOfRangeException("No digits")];
+    }
+    let negative = _TextFloat_Sign(scan);
+    _TextFloat_MantissaDigits(scan, false);
+    if (_TextFloat_Peek(scan) == 46) {
+        scan.pos = scan.pos + 1;
+        _TextFloat_MantissaDigits(scan, true);
+    }
+    if (!scan.sawDigit) {
+        return [0.0, ArgumentOutOfRangeException("No digits")];
+    }
+    let err = _TextFloat_Exponent(scan);
+    if (err != null) {
+        return [0.0, err];
+    }
+    if (scan.pos != scan.length) {
+        return [0.0, ArgumentOutOfRangeException("Unexpected trailing characters")];
+    }
+    return _TextFloat_Value(scan, negative);
+}
+
+// Parses a decimal float: optional sign, digits with an optional fraction,
+// optional exponent (`1.5e-3`). No whitespace. The result is correctly
+// rounded (ties to even), like strtod. Returns [float, error].
+function Text_ParseFloat(text) {
+    let err = _Text_CheckString(text, "text");
+    if (err != null) {
+        return [0.0, err];
+    }
+    let handle = _Text_Bytes(text);
+    let result = _TextFloat_Parse(_TextFloat_NewScan(handle, __string_length(text)));
+    __free_bytes(handle);
+    return result;
+}
+
+// ---------------------------------------------------------------------------
+// Formatting.
+// ---------------------------------------------------------------------------
+
+// Pushes the names of digits[first .. stop) onto `parts`.
+function _TextFloat_PushDigits(parts, digits, first, stop) {
+    let i = first;
+    while (i < stop) {
+        __runtime_array_push(parts, _Text_DecimalNames[digits[i]]);
+        i = i + 1;
+    }
+    return null;
+}
+
+// Pushes `count` zeros onto `parts`.
+function _TextFloat_PushZeros(parts, count) {
+    let i = 0;
+    while (i < count) {
+        __runtime_array_push(parts, "0");
+        i = i + 1;
+    }
+    return null;
+}
+
+// Plain notation for digits with exponent e10 (-6 <= e10 < 21).
+function _TextFloat_Plain(parts, digits, e10) {
+    let n = __runtime_array_length(digits);
+    if (e10 < 0) {
+        __runtime_array_push(parts, "0.");
+        _TextFloat_PushZeros(parts, (0 - e10) - 1);
+        _TextFloat_PushDigits(parts, digits, 0, n);
+        return null;
+    }
+    let intDigits = e10 + 1;
+    if (n >= intDigits) {
+        _TextFloat_PushDigits(parts, digits, 0, intDigits);
+    } else {
+        _TextFloat_PushDigits(parts, digits, 0, n);
+        _TextFloat_PushZeros(parts, intDigits - n);
+    }
+    __runtime_array_push(parts, ".");
+    if (n > intDigits) {
+        _TextFloat_PushDigits(parts, digits, intDigits, n);
+    } else {
+        __runtime_array_push(parts, "0");
+    }
+    return null;
+}
+
+// Scientific notation: `d.ddde+X` / `de-X`.
+function _TextFloat_Scientific(parts, digits, e10) {
+    let n = __runtime_array_length(digits);
+    _TextFloat_PushDigits(parts, digits, 0, 1);
+    if (n > 1) {
+        __runtime_array_push(parts, ".");
+        _TextFloat_PushDigits(parts, digits, 1, n);
+    }
+    if (e10 < 0) {
+        __runtime_array_push(parts, "e-");
+        __runtime_array_push(parts, __int_to_string(0 - e10));
+    } else {
+        __runtime_array_push(parts, "e+");
+        __runtime_array_push(parts, __int_to_string(e10));
+    }
+    return null;
+}
+
+// The shortest decimal that reads back as exactly `value` (the digits of
+// JavaScript's Number#toString / Python's repr). Plain notation for
+// 1e-6 <= |value| < 1e21, scientific (`1.5e-7`, `1e+21`) otherwise. Integral
+// values keep a `.0`. Returns [string, error]; NaN and infinities are errors.
+function Text_FormatFloatShortest(value) {
+    let err = _Text_CheckFiniteFloat(value);
+    if (err != null) {
+        return ["", err];
+    }
+    if (value == 0.0) {
+        if (1.0 / value < 0.0) {
+            return ["-0.0", null];
+        }
+        return ["0.0", null];
+    }
+    let short = _FloatConv_shortest(value);
+    let parts = [];
+    if (value < 0.0) {
+        __runtime_array_push(parts, "-");
+    }
+    if (short[1] >= 0 - 6 && short[1] < 21) {
+        _TextFloat_Plain(parts, short[0], short[1]);
+    } else {
+        _TextFloat_Scientific(parts, short[0], short[1]);
+    }
+    return [_Text_Concat(parts), null];
+}
+
+// Formats a float with `decimals` (0..15) places, rounding the exact binary
+// value half away from zero. A negative value that rounds to zero keeps its
+// '-' ("-0"). Returns [string, error].
+function Text_FormatFloat(value, decimals) {
+    if (__runtime_value_kind(value) != "float") {
+        return ["", ArgumentOutOfRangeException("value must be a float")];
+    }
+    let err = _Text_CheckInteger(decimals, "decimals");
+    if (err == null && (decimals < 0 || decimals > 15)) {
+        err = ArgumentOutOfRangeException("decimals must be between 0 and 15");
+    }
+    if (err == null) {
+        err = _Text_CheckFiniteFloat(value);
+    }
+    if (err != null) {
+        return ["", err];
+    }
+    let digits = _FloatConv_fixedDigits(value, decimals);
+    let parts = [];
+    if (value < 0.0) {
+        __runtime_array_push(parts, "-");
+    }
+    let n = __string_length(digits);
+    if (decimals == 0) {
+        __runtime_array_push(parts, digits);
+    } else if (n <= decimals) {
+        __runtime_array_push(parts, "0.");
+        _TextFloat_PushZeros(parts, decimals - n);
+        __runtime_array_push(parts, digits);
+    } else {
+        let handle = _Text_Bytes(digits);
+        __runtime_array_push(parts, __bytes_to_string(handle, 0, n - decimals));
+        __runtime_array_push(parts, ".");
+        __runtime_array_push(parts, __bytes_to_string(handle, n - decimals, decimals));
+        __free_bytes(handle);
+    }
+    return [_Text_Concat(parts), null];
+}

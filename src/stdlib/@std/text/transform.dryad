@@ -1,0 +1,174 @@
+// @std/text/transform.dryad
+// New strings from old: ASCII case, trimming, repeating and padding.
+
+import { ArgumentOutOfRangeException } from "@std/core/exceptions";
+import {
+    _Text_MaxInt, _Text_CheckString, _Text_CheckInteger, _Text_Bytes, _Text_Range, _Text_IsWhitespace,
+    _Text_AllocationError
+} from "@std/text/internal";
+
+// Maps ASCII A..Z to a..z (or the reverse); other bytes are unchanged.
+function _Text_ConvertAsciiCase(text, toUpper) {
+    let err = _Text_CheckString(text, "text");
+    if (err != null) {
+        return ["", err];
+    }
+    let length = __string_length(text);
+    let handle = _Text_Bytes(text);
+    let low = 65;
+    let shift = 32;
+    if (toUpper) {
+        low = 97;
+        shift = 0 - 32;
+    }
+    let i = 0;
+    while (i < length) {
+        let b = __buffer_get(handle, i);
+        if (b >= low && b < low + 26) {
+            __buffer_set(handle, i, b + shift);
+        }
+        i = i + 1;
+    }
+    let result = _Text_Range(handle, 0, length);
+    __free_bytes(handle);
+    return [result, null];
+}
+
+function Text_ToLowerAscii(text) {
+    return _Text_ConvertAsciiCase(text, false);
+}
+
+function Text_ToUpperAscii(text) {
+    return _Text_ConvertAsciiCase(text, true);
+}
+
+// `text` without ASCII whitespace at the start and/or end.
+function _Text_TrimSides(text, atStart, atEnd) {
+    let err = _Text_CheckString(text, "text");
+    if (err != null) {
+        return ["", err];
+    }
+    let handle = _Text_Bytes(text);
+    let start = 0;
+    let end = __string_length(text);
+    if (atStart) {
+        while (start < end && _Text_IsWhitespace(__buffer_get(handle, start))) {
+            start = start + 1;
+        }
+    }
+    if (atEnd) {
+        while (end > start && _Text_IsWhitespace(__buffer_get(handle, end - 1))) {
+            end = end - 1;
+        }
+    }
+    let result = _Text_Range(handle, start, end);
+    __free_bytes(handle);
+    return [result, null];
+}
+
+function Text_TrimStart(text) {
+    return _Text_TrimSides(text, true, false);
+}
+
+function Text_TrimEnd(text) {
+    return _Text_TrimSides(text, false, true);
+}
+
+function Text_Trim(text) {
+    return _Text_TrimSides(text, true, true);
+}
+
+// Fills handle[offset .. offset + count) with copies of the `patternLen`
+// bytes at `pattern` (the last copy may be cut short).
+function _Text_FillPattern(handle, offset, count, pattern, patternLen) {
+    let written = 0;
+    while (written < count) {
+        let chunk = patternLen;
+        if (chunk > count - written) {
+            chunk = count - written;
+        }
+        __memmove(handle, offset + written, pattern, 0, chunk);
+        written = written + chunk;
+    }
+    return null;
+}
+
+// `text` repeated `count` times. Returns [string, error].
+function Text_Repeat(text, count) {
+    let err = _Text_CheckString(text, "text");
+    if (err == null) {
+        err = _Text_CheckInteger(count, "count");
+    }
+    if (err == null && count < 0) {
+        err = ArgumentOutOfRangeException("count must not be negative");
+    }
+    if (err != null) {
+        return ["", err];
+    }
+    let length = __string_length(text);
+    if (length == 0 || count == 0) {
+        return ["", null];
+    }
+    if (length > _Text_MaxInt / count) {
+        return ["", ArgumentOutOfRangeException("Repeat size too large")];
+    }
+    let total = length * count;
+    let out = __alloc_bytes(total);
+    if (out == null) {
+        return ["", _Text_AllocationError()];
+    }
+    let pattern = _Text_Bytes(text);
+    _Text_FillPattern(out, 0, total, pattern, length);
+    __free_bytes(pattern);
+    let result = _Text_Range(out, 0, total);
+    __free_bytes(out);
+    return [result, null];
+}
+
+// Pads `text` to `length` bytes with copies of `pad`, before (PadStart) or
+// after (PadEnd) it. Byte-based, not code points.
+function _Text_Pad(text, length, pad, atEnd) {
+    let err = _Text_CheckString(text, "text");
+    if (err == null) {
+        err = _Text_CheckInteger(length, "length");
+    }
+    if (err == null) {
+        err = _Text_CheckString(pad, "pad");
+    }
+    if (err == null && __string_length(pad) == 0) {
+        err = ArgumentOutOfRangeException("pad must not be empty");
+    }
+    if (err != null) {
+        return ["", err];
+    }
+    let textLen = __string_length(text);
+    if (length <= textLen) {
+        return [text, null];
+    }
+    let needed = length - textLen;
+    let textOffset = needed;
+    let padOffset = 0;
+    if (atEnd) {
+        textOffset = 0;
+        padOffset = textLen;
+    }
+    let out = __alloc_bytes(length);
+    if (out == null) {
+        return ["", _Text_AllocationError()];
+    }
+    let pattern = _Text_Bytes(pad);
+    _Text_FillPattern(out, padOffset, needed, pattern, __string_length(pad));
+    __free_bytes(pattern);
+    __string_to_bytes(text, out, textOffset);
+    let result = _Text_Range(out, 0, length);
+    __free_bytes(out);
+    return [result, null];
+}
+
+function Text_PadStart(text, length, pad) {
+    return _Text_Pad(text, length, pad, false);
+}
+
+function Text_PadEnd(text, length, pad) {
+    return _Text_Pad(text, length, pad, true);
+}

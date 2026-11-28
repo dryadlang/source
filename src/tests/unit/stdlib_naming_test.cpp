@@ -161,8 +161,8 @@ TEST(StdlibNamingTest, BarrelsExportTheWholePublicApi) {
     const fs::path root = fs::path(DRYAD_STDLIB_DIR) / "@std";
     Interpreter interp;
     interp.set_stdlib_root(DRYAD_STDLIB_DIR);
-    // bytes and text are single-module packages: the module is the barrel.
-    for (const std::string package : {"core", "buffers", "io", "async", "net"}) {
+    // bytes is a single-module package: the module is the barrel.
+    for (const std::string package : {"core", "buffers", "io", "async", "net", "text"}) {
         std::vector<std::string> names;
         for (const auto& path : stdlib_files()) {
             const std::string module = module_of(path);

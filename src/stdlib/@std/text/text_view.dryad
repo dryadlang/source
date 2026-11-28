@@ -1,0 +1,150 @@
+// @std/text/text_view.dryad
+// TextView: a non-owning, byte-indexed view over part of a Buffer.
+
+import { ArgumentNullException, ArgumentOutOfRangeException, Exception } from "@std/core/exceptions";
+import { Buffer_Len, Buffer_GetActualHandle, Buffer_GetOffset } from "@std/buffers/buffer";
+import { _Text_CheckInteger } from "@std/text/internal";
+import { _Utf8_Decode } from "@std/text/utf8";
+
+// Validates the constructor arguments. Returns [resolvedLength, error]; a
+// length of -1 means "to the end of the buffer".
+function _TextView_Resolve(buffer, offset, length) {
+    if (buffer == null) {
+        return [0, ArgumentNullException("buffer")];
+    }
+    if (__runtime_value_kind(buffer) != "object") {
+        return [0, ArgumentOutOfRangeException("buffer must be a Buffer")];
+    }
+    let bufLen = Buffer_Len(buffer);
+    if (bufLen == null) {
+        return [0, ArgumentOutOfRangeException("buffer must be a Buffer")];
+    }
+    if (__runtime_value_kind(bufLen) != "integer") {
+        return [0, bufLen];
+    }
+    let err = _Text_CheckInteger(offset, "offset");
+    if (err == null) {
+        err = _Text_CheckInteger(length, "length");
+    }
+    if (err == null && offset < 0) {
+        err = ArgumentOutOfRangeException("offset must not be negative");
+    }
+    if (err == null && offset > bufLen) {
+        err = ArgumentOutOfRangeException("offset out of range");
+    }
+    if (err != null) {
+        return [0, err];
+    }
+    let resolved = length;
+    if (resolved == 0 - 1) {
+        resolved = bufLen - offset;
+    }
+    if (resolved < 0) {
+        return [0, ArgumentOutOfRangeException("length must not be negative")];
+    }
+    if (resolved > bufLen - offset) {
+        return [0, ArgumentOutOfRangeException("length out of range")];
+    }
+    return [resolved, null];
+}
+
+// Bytes in the UTF-8 sequence that starts with `lead`, or 0 for a byte that
+// cannot start one.
+function _TextView_SequenceLength(lead) {
+    if (lead < 128) {
+        return 1;
+    }
+    if (lead >= 194 && lead <= 223) {
+        return 2;
+    }
+    if (lead >= 224 && lead <= 239) {
+        return 3;
+    }
+    if (lead >= 240 && lead <= 244) {
+        return 4;
+    }
+    return 0;
+}
+
+// The view's error, or the buffer's error once it was disposed, or null.
+function _TextView_Error(view) {
+    if (view._error != null) {
+        return view._error;
+    }
+    let len = Buffer_Len(view._buffer);
+    if (__runtime_value_kind(len) != "integer") {
+        return len;
+    }
+    return null;
+}
+
+// The caller keeps the buffer alive while the view is used; the view never
+// disposes it.
+class TextView {
+    constructor(buffer, offset = 0, length = -1) {
+        this._buffer = buffer;
+        this._offset = offset;
+        let r = _TextView_Resolve(buffer, offset, length);
+        this._length = r[0];
+        this._error = r[1];
+    }
+
+    length() {
+        if (this._error != null) {
+            return this._error;
+        }
+        return this._length;
+    }
+
+    slice(start, end) {
+        if (this._error != null) {
+            return this._error;
+        }
+        let err = _Text_CheckInteger(start, "start");
+        if (err == null) {
+            err = _Text_CheckInteger(end, "end");
+        }
+        if (err == null && (start < 0 || end < start || end > this._length)) {
+            err = ArgumentOutOfRangeException("Slice range out of bounds");
+        }
+        if (err != null) {
+            return err;
+        }
+        return new TextView(this._buffer, this._offset + start, end - start);
+    }
+
+    codePointAt(byteIndex) {
+        let err = _TextView_Error(this);
+        if (err != null) {
+            return [0, err];
+        }
+        err = _Text_CheckInteger(byteIndex, "byteIndex");
+        if (err == null && (byteIndex < 0 || byteIndex >= this._length)) {
+            err = ArgumentOutOfRangeException("Byte index out of range");
+        }
+        if (err != null) {
+            return [0, err];
+        }
+        let handle = Buffer_GetActualHandle(this._buffer);
+        let base = Buffer_GetOffset(this._buffer);
+        let lead = __buffer_get(handle, base + this._offset + byteIndex);
+        let sequence = _TextView_SequenceLength(lead);
+        if (sequence != 0 && byteIndex + sequence > this._length) {
+            return [0, Exception("Truncated UTF-8 sequence in view")];
+        }
+        // Decoded against the whole buffer: the view's end was checked above.
+        return _Utf8_Decode(handle, base, Buffer_Len(this._buffer), this._offset + byteIndex);
+    }
+
+    toString() {
+        let err = _TextView_Error(this);
+        if (err != null) {
+            return err;
+        }
+        if (this._length == 0) {
+            return "";
+        }
+        return __bytes_to_string(Buffer_GetActualHandle(this._buffer),
+                                 Buffer_GetOffset(this._buffer) + this._offset, this._length);
+    }
+}

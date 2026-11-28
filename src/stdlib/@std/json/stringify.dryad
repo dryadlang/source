@@ -1,0 +1,310 @@
+// @std/json/stringify.dryad
+// Dryad values -> JSON text.
+//
+// Iterative, like the parser: open arrays and objects are frames on an
+// explicit stack, and nesting beyond _Json_maxDepth (usually a cycle) is an
+// error. Object keys are written in byte order, so output is deterministic.
+
+import { Text_FormatFloatShortest } from "@std/text";
+import { _Text_Bytes, _Text_Concat } from "@std/text/internal";
+import { _Text_CompareBytes } from "@std/text/search";
+import { _Json_maxDepth } from "@std/json/parse";
+
+let _JsonWrite_Hex = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"];
+
+// ---------------------------------------------------------------------------
+// Strings and keys.
+// ---------------------------------------------------------------------------
+
+// The escape for byte `b`, or null when it is written as is.
+function _JsonWrite_Escape(b) {
+    if (b == 34) {
+        return "\\\"";
+    }
+    if (b == 92) {
+        return "\\\\";
+    }
+    if (b >= 32) {
+        return null;
+    }
+    if (b == 10) {
+        return "\\n";
+    }
+    if (b == 13) {
+        return "\\r";
+    }
+    if (b == 9) {
+        return "\\t";
+    }
+    if (b == 8) {
+        return "\\b";
+    }
+    if (b == 12) {
+        return "\\f";
+    }
+    return "\\u00" + _JsonWrite_Hex[b / 16] + _JsonWrite_Hex[b % 16];
+}
+
+// `text` as a JSON string literal. Quotes, backslashes and control characters
+// are escaped; everything else (including non-ASCII UTF-8) is copied.
+function _JsonWrite_Quote(text) {
+    let n = __string_length(text);
+    let handle = _Text_Bytes(text);
+    let parts = ["\""];
+    let runStart = 0;
+    let i = 0;
+    while (i < n) {
+        let escape = _JsonWrite_Escape(__buffer_get(handle, i));
+        if (escape != null) {
+            __runtime_array_push(parts, __bytes_to_string(handle, runStart, i - runStart));
+            __runtime_array_push(parts, escape);
+            runStart = i + 1;
+        }
+        i = i + 1;
+    }
+    __runtime_array_push(parts, __bytes_to_string(handle, runStart, n - runStart));
+    __free_bytes(handle);
+    __runtime_array_push(parts, "\"");
+    return _Text_Concat(parts);
+}
+
+// The keys of an object in byte order (merge sort).
+function _JsonWrite_SortedKeys(keys) {
+    let n = __runtime_array_length(keys);
+    if (n <= 1) {
+        return keys;
+    }
+    let mid = n / 2;
+    let left = [];
+    let right = [];
+    let i = 0;
+    while (i < n) {
+        if (i < mid) {
+            __runtime_array_push(left, keys[i]);
+        } else {
+            __runtime_array_push(right, keys[i]);
+        }
+        i = i + 1;
+    }
+    left = _JsonWrite_SortedKeys(left);
+    right = _JsonWrite_SortedKeys(right);
+    let merged = [];
+    let a = 0;
+    let b = 0;
+    while (a < mid || b < n - mid) {
+        if (b >= n - mid || (a < mid && _Text_CompareBytes(left[a], right[b]) <= 0)) {
+            __runtime_array_push(merged, left[a]);
+            a = a + 1;
+        } else {
+            __runtime_array_push(merged, right[b]);
+            b = b + 1;
+        }
+    }
+    return merged;
+}
+
+// ---------------------------------------------------------------------------
+// Writer.
+// ---------------------------------------------------------------------------
+
+function _JsonWrite_New(indent) {
+    let w = __runtime_create_object();
+    w.out = [];
+    w.indent = indent;
+    w.pretty = indent != "";
+    w.stack = [];
+    w.depth = 0;
+    w.error = null;
+    return w;
+}
+
+function _JsonWrite_Fail(w, message) {
+    if (w.error == null) {
+        w.error = "JSON stringify error: " + message;
+    }
+    return null;
+}
+
+function _JsonWrite_Push(w, text) {
+    __runtime_array_push(w.out, text);
+    return null;
+}
+
+// Opens an array (keys == null) or object frame.
+function _JsonWrite_Open(w, value, keys, count) {
+    if (w.depth >= _Json_maxDepth) {
+        return _JsonWrite_Fail(w, "nesting deeper than 512 levels (a cycle?)");
+    }
+    let frame = __runtime_create_object();
+    frame.value = value;
+    frame.keys = keys;
+    frame.count = count;
+    frame.index = 0;
+    // Indentation of the closing bracket and of the items.
+    frame.outer = "";
+    if (w.depth > 0) {
+        frame.outer = w.stack[w.depth - 1].inner;
+    }
+    frame.inner = frame.outer + w.indent;
+    if (keys == null) {
+        _JsonWrite_Push(w, "[");
+    } else {
+        _JsonWrite_Push(w, "{");
+    }
+    if (w.depth == __runtime_array_length(w.stack)) {
+        __runtime_array_push(w.stack, frame);
+    } else {
+        w.stack[w.depth] = frame;
+    }
+    w.depth = w.depth + 1;
+    return null;
+}
+
+// Writes a scalar, or opens a frame for a non-empty array or object.
+function _JsonWrite_Value(w, value) {
+    let kind = __runtime_value_kind(value);
+    // Class instances opt in with a toJson() method returning a
+    // JSON-compatible value (which may itself be an instance).
+    let conversions = 0;
+    while (kind == "instance") {
+        if (__runtime_value_kind(value.toJson) != "function") {
+            return _JsonWrite_Fail(w, "class instances need a toJson() method");
+        }
+        conversions = conversions + 1;
+        if (w.depth + conversions > _Json_maxDepth) {
+            return _JsonWrite_Fail(w, "nesting deeper than 512 levels (a cycle?)");
+        }
+        value = value.toJson();
+        kind = __runtime_value_kind(value);
+    }
+    if (kind == "null") {
+        return _JsonWrite_Push(w, "null");
+    }
+    if (kind == "boolean") {
+        if (value) {
+            return _JsonWrite_Push(w, "true");
+        }
+        return _JsonWrite_Push(w, "false");
+    }
+    if (kind == "integer") {
+        return _JsonWrite_Push(w, __int_to_string(value));
+    }
+    if (kind == "float") {
+        let text = Text_FormatFloatShortest(value);
+        if (text[1] != null) {
+            return _JsonWrite_Fail(w, "NaN and infinities have no JSON form");
+        }
+        return _JsonWrite_Push(w, text[0]);
+    }
+    if (kind == "string") {
+        return _JsonWrite_Push(w, _JsonWrite_Quote(value));
+    }
+    if (kind == "array") {
+        let n = __runtime_array_length(value);
+        if (n == 0) {
+            return _JsonWrite_Push(w, "[]");
+        }
+        return _JsonWrite_Open(w, value, null, n);
+    }
+    if (kind == "object") {
+        let keys = _JsonWrite_SortedKeys(__runtime_object_keys(value));
+        let n = __runtime_array_length(keys);
+        if (n == 0) {
+            return _JsonWrite_Push(w, "{}");
+        }
+        return _JsonWrite_Open(w, value, keys, n);
+    }
+    return _JsonWrite_Fail(w, "cannot serialize a " + kind);
+}
+
+// Writes the next item of the innermost frame, or closes it.
+function _JsonWrite_Step(w) {
+    let frame = w.stack[w.depth - 1];
+    if (frame.index >= frame.count) {
+        if (w.pretty) {
+            _JsonWrite_Push(w, "\n" + frame.outer);
+        }
+        if (frame.keys == null) {
+            _JsonWrite_Push(w, "]");
+        } else {
+            _JsonWrite_Push(w, "}");
+        }
+        w.depth = w.depth - 1;
+        return null;
+    }
+    if (frame.index > 0) {
+        _JsonWrite_Push(w, ",");
+    }
+    if (w.pretty) {
+        _JsonWrite_Push(w, "\n" + frame.inner);
+    }
+    let item = null;
+    if (frame.keys == null) {
+        item = frame.value[frame.index];
+    } else {
+        let key = frame.keys[frame.index];
+        _JsonWrite_Push(w, _JsonWrite_Quote(key));
+        if (w.pretty) {
+            _JsonWrite_Push(w, ": ");
+        } else {
+            _JsonWrite_Push(w, ":");
+        }
+        item = __runtime_object_get(frame.value, key);
+    }
+    frame.index = frame.index + 1;
+    return _JsonWrite_Value(w, item);
+}
+
+// JSON text for `value` with `indent` per level ("" = compact).
+// Returns [string, error].
+function _JsonWrite_Stringify(value, indent) {
+    let w = _JsonWrite_New(indent);
+    _JsonWrite_Value(w, value);
+    while (w.error == null && w.depth > 0) {
+        _JsonWrite_Step(w);
+    }
+    if (w.error != null) {
+        return ["", w.error];
+    }
+    return [_Text_Concat(w.out), null];
+}
+
+// The indent unit for Json_StringifyPretty, as [string, error].
+function _JsonWrite_IndentUnit(indent) {
+    let kind = __runtime_value_kind(indent);
+    if (kind == "string") {
+        return [indent, null];
+    }
+    if (kind != "integer") {
+        return ["", "JSON stringify error: indent must be a number or a string"];
+    }
+    if (indent < 0 || indent > 10) {
+        return ["", "JSON stringify error: indent must be between 0 and 10"];
+    }
+    let unit = "";
+    let i = 0;
+    while (i < indent) {
+        unit = unit + " ";
+        i = i + 1;
+    }
+    return [unit, null];
+}
+
+// ---------------------------------------------------------------------------
+// Public API.
+// ---------------------------------------------------------------------------
+
+// Compact JSON text for `value`. Returns [string, error].
+function Json_Stringify(value) {
+    return _JsonWrite_Stringify(value, "");
+}
+
+// Indented JSON text: `indent` is a number of spaces (0..10) or a string of
+// spaces/tabs. Returns [string, error].
+function Json_StringifyPretty(value, indent = 2) {
+    let unit = _JsonWrite_IndentUnit(indent);
+    if (unit[1] != null) {
+        return unit;
+    }
+    return _JsonWrite_Stringify(value, unit[0]);
+}

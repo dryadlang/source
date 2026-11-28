@@ -1,0 +1,494 @@
+// @std/json/parse.dryad
+// JSON text -> Dryad values (RFC 8259).
+//
+// The parser is iterative: open arrays and objects live on an explicit stack,
+// so deep nesting is limited by _Json_maxDepth, not by the call stack.
+
+import { Text_ParseInt, Text_ParseFloat, Text_FromCodePoint } from "@std/text";
+import { _Text_Bytes, _Text_Concat } from "@std/text/internal";
+
+let _Json_maxDepth = 512;
+
+// ---------------------------------------------------------------------------
+// Parser state and errors.
+// ---------------------------------------------------------------------------
+
+function _JsonParse_New(text) {
+    let p = __runtime_create_object();
+    p.handle = _Text_Bytes(text);
+    p.length = __string_length(text);
+    p.pos = 0;
+    p.error = null;
+    return p;
+}
+
+// The byte at the cursor, or -1 at the end.
+function _JsonParse_Peek(p) {
+    if (p.pos >= p.length) {
+        return 0 - 1;
+    }
+    return __buffer_get(p.handle, p.pos);
+}
+
+// "line L, column C" for byte offset `at` (columns count bytes, from 1).
+function _JsonParse_Position(p, at) {
+    let line = 1;
+    let column = 1;
+    let i = 0;
+    while (i < at && i < p.length) {
+        if (__buffer_get(p.handle, i) == 10) {
+            line = line + 1;
+            column = 1;
+        } else {
+            column = column + 1;
+        }
+        i = i + 1;
+    }
+    return "line " + __int_to_string(line) + ", column " + __int_to_string(column);
+}
+
+// Records the first error (at the cursor) and returns null.
+function _JsonParse_Fail(p, message) {
+    if (p.error == null) {
+        p.error = "JSON parse error: " + message + " at " + _JsonParse_Position(p, p.pos);
+    }
+    return null;
+}
+
+// "'x'" for printable ASCII, "byte N" otherwise.
+function _JsonParse_Describe(b) {
+    if (b >= 32 && b < 127) {
+        return "'" + Text_FromCodePoint(b)[0] + "'";
+    }
+    return "byte " + __int_to_string(b);
+}
+
+function _JsonParse_SkipSpace(p) {
+    let b = _JsonParse_Peek(p);
+    while (b == 32 || b == 9 || b == 10 || b == 13) {
+        p.pos = p.pos + 1;
+        b = _JsonParse_Peek(p);
+    }
+    return null;
+}
+
+// Consumes `byte` if it is next. Returns whether it did.
+function _JsonParse_Accept(p, byte) {
+    if (_JsonParse_Peek(p) == byte) {
+        p.pos = p.pos + 1;
+        return true;
+    }
+    return false;
+}
+
+function _JsonParse_IsDigit(b) {
+    return b >= 48 && b <= 57;
+}
+
+// Consumes one or more digits; returns how many.
+function _JsonParse_Digits(p) {
+    let start = p.pos;
+    while (_JsonParse_IsDigit(_JsonParse_Peek(p))) {
+        p.pos = p.pos + 1;
+    }
+    return p.pos - start;
+}
+
+// ---------------------------------------------------------------------------
+// Scalars.
+// ---------------------------------------------------------------------------
+
+// `word` (true/false/null) at the cursor, giving `value`.
+function _JsonParse_Literal(p, word, value) {
+    let n = __string_length(word);
+    if (p.pos + n > p.length || __bytes_to_string(p.handle, p.pos, n) != word) {
+        return _JsonParse_Fail(p, "Invalid literal");
+    }
+    p.pos = p.pos + n;
+    return value;
+}
+
+// A number: an integer when it has no fraction or exponent and fits in 64
+// bits, otherwise a correctly rounded float.
+function _JsonParse_Number(p) {
+    let start = p.pos;
+    _JsonParse_Accept(p, 45);
+    if (!_JsonParse_IsDigit(_JsonParse_Peek(p))) {
+        return _JsonParse_Fail(p, "Expected a digit");
+    }
+    if (_JsonParse_Accept(p, 48)) {
+        if (_JsonParse_IsDigit(_JsonParse_Peek(p))) {
+            return _JsonParse_Fail(p, "Leading zeros are not allowed");
+        }
+    } else {
+        _JsonParse_Digits(p);
+    }
+    let isInteger = true;
+    if (_JsonParse_Accept(p, 46)) {
+        isInteger = false;
+        if (_JsonParse_Digits(p) == 0) {
+            return _JsonParse_Fail(p, "Expected a digit after the decimal point");
+        }
+    }
+    if (_JsonParse_Accept(p, 101) || _JsonParse_Accept(p, 69)) {
+        isInteger = false;
+        if (!_JsonParse_Accept(p, 43)) {
+            _JsonParse_Accept(p, 45);
+        }
+        if (_JsonParse_Digits(p) == 0) {
+            return _JsonParse_Fail(p, "Expected a digit in the exponent");
+        }
+    }
+    let text = __bytes_to_string(p.handle, start, p.pos - start);
+    if (isInteger) {
+        let asInt = Text_ParseInt(text, 10);
+        if (asInt[1] == null) {
+            return asInt[0];
+        }
+    }
+    let asFloat = Text_ParseFloat(text);
+    if (asFloat[1] != null) {
+        p.pos = start;
+        return _JsonParse_Fail(p, "Number out of range");
+    }
+    return asFloat[0];
+}
+
+function _JsonParse_HexValue(b) {
+    if (b >= 48 && b <= 57) {
+        return b - 48;
+    }
+    if (b >= 97 && b <= 102) {
+        return b - 87;
+    }
+    if (b >= 65 && b <= 70) {
+        return b - 55;
+    }
+    return 0 - 1;
+}
+
+// Four hex digits at the cursor (consumed), or -1 (nothing consumed).
+function _JsonParse_Hex4(p) {
+    if (p.pos + 4 > p.length) {
+        return 0 - 1;
+    }
+    let value = 0;
+    let i = 0;
+    while (i < 4) {
+        let h = _JsonParse_HexValue(__buffer_get(p.handle, p.pos + i));
+        if (h < 0) {
+            return 0 - 1;
+        }
+        value = value * 16 + h;
+        i = i + 1;
+    }
+    p.pos = p.pos + 4;
+    return value;
+}
+
+// The code point of a \u escape (the cursor is after "\u"), joining a
+// surrogate pair. Returns -1 after recording an error.
+function _JsonParse_UnicodeEscape(p) {
+    let code = _JsonParse_Hex4(p);
+    if (code < 0) {
+        _JsonParse_Fail(p, "Invalid \\u escape");
+        return 0 - 1;
+    }
+    if (code >= 56320 && code <= 57343) {
+        _JsonParse_Fail(p, "Unpaired surrogate in \\u escape");
+        return 0 - 1;
+    }
+    if (code < 55296 || code > 56319) {
+        return code;
+    }
+    // A high surrogate must be followed by \u and a low surrogate.
+    if (p.pos + 2 > p.length || __buffer_get(p.handle, p.pos) != 92 ||
+        __buffer_get(p.handle, p.pos + 1) != 117) {
+        _JsonParse_Fail(p, "Unpaired surrogate in \\u escape");
+        return 0 - 1;
+    }
+    p.pos = p.pos + 2;
+    let low = _JsonParse_Hex4(p);
+    if (low < 56320 || low > 57343) {
+        _JsonParse_Fail(p, "Unpaired surrogate in \\u escape");
+        return 0 - 1;
+    }
+    return 65536 + (code - 55296) * 1024 + (low - 56320);
+}
+
+// The text of the escape after a backslash (cursor on the escape letter), or
+// null after recording an error.
+function _JsonParse_Escape(p) {
+    let e = _JsonParse_Peek(p);
+    p.pos = p.pos + 1;
+    if (e == 34) {
+        return "\"";
+    }
+    if (e == 92) {
+        return "\\";
+    }
+    if (e == 47) {
+        return "/";
+    }
+    if (e == 110) {
+        return "\n";
+    }
+    if (e == 114) {
+        return "\r";
+    }
+    if (e == 116) {
+        return "\t";
+    }
+    if (e == 98) {
+        return Text_FromCodePoint(8)[0];
+    }
+    if (e == 102) {
+        return Text_FromCodePoint(12)[0];
+    }
+    if (e == 117) {
+        let code = _JsonParse_UnicodeEscape(p);
+        if (code < 0) {
+            return null;
+        }
+        return Text_FromCodePoint(code)[0];
+    }
+    p.pos = p.pos - 1;
+    return _JsonParse_Fail(p, "Invalid escape");
+}
+
+// A string; the cursor is on the opening quote. Unescaped runs are copied as
+// whole slices.
+function _JsonParse_String(p) {
+    p.pos = p.pos + 1;
+    let parts = [];
+    let runStart = p.pos;
+    while (p.pos < p.length) {
+        let b = __buffer_get(p.handle, p.pos);
+        if (b == 34 || b == 92) {
+            __runtime_array_push(parts, __bytes_to_string(p.handle, runStart, p.pos - runStart));
+            p.pos = p.pos + 1;
+            if (b == 34) {
+                return _Text_Concat(parts);
+            }
+            if (p.pos >= p.length) {
+                return _JsonParse_Fail(p, "Unterminated string");
+            }
+            let piece = _JsonParse_Escape(p);
+            if (piece == null) {
+                return null;
+            }
+            __runtime_array_push(parts, piece);
+            runStart = p.pos;
+        } else if (b < 32) {
+            return _JsonParse_Fail(p, "Control character in string");
+        } else {
+            p.pos = p.pos + 1;
+        }
+    }
+    return _JsonParse_Fail(p, "Unterminated string");
+}
+
+// ---------------------------------------------------------------------------
+// Values and containers.
+// ---------------------------------------------------------------------------
+
+// An open array or object on the parser stack.
+function _JsonParse_Frame(container, isObject) {
+    let frame = __runtime_create_object();
+    frame.container = container;
+    frame.isObject = isObject;
+    frame.key = null;
+    return frame;
+}
+
+// Reads `"key" :` inside an object (the cursor may be before whitespace).
+// Returns false after recording an error.
+function _JsonParse_Key(p, frame) {
+    _JsonParse_SkipSpace(p);
+    if (_JsonParse_Peek(p) != 34) {
+        _JsonParse_Fail(p, "Expected a string key");
+        return false;
+    }
+    let key = _JsonParse_String(p);
+    if (p.error != null) {
+        return false;
+    }
+    _JsonParse_SkipSpace(p);
+    if (!_JsonParse_Accept(p, 58)) {
+        _JsonParse_Fail(p, "Expected ':'");
+        return false;
+    }
+    frame.key = key;
+    return true;
+}
+
+// Opens an array or object. Returns the new frame, or null when the
+// container closes at once (then `p.closed` holds it) or on error.
+function _JsonParse_Open(p, isObject) {
+    p.pos = p.pos + 1;
+    let container = [];
+    let closer = 93;
+    if (isObject) {
+        container = __runtime_create_object();
+        closer = 125;
+    }
+    _JsonParse_SkipSpace(p);
+    if (_JsonParse_Accept(p, closer)) {
+        p.closed = container;
+        return null;
+    }
+    let frame = _JsonParse_Frame(container, isObject);
+    if (isObject && !_JsonParse_Key(p, frame)) {
+        return null;
+    }
+    return frame;
+}
+
+// A scalar at the cursor (whitespace skipped), or null with p.error set.
+function _JsonParse_Scalar(p, b) {
+    if (b == 34) {
+        return _JsonParse_String(p);
+    }
+    if (b == 116) {
+        return _JsonParse_Literal(p, "true", true);
+    }
+    if (b == 102) {
+        return _JsonParse_Literal(p, "false", false);
+    }
+    if (b == 110) {
+        return _JsonParse_Literal(p, "null", null);
+    }
+    if (b == 45 || _JsonParse_IsDigit(b)) {
+        return _JsonParse_Number(p);
+    }
+    return _JsonParse_Fail(p, "Unexpected " + _JsonParse_Describe(b));
+}
+
+function _JsonParse_Add(frame, value) {
+    if (frame.isObject) {
+        __runtime_object_set(frame.container, frame.key, value);
+    } else {
+        __runtime_array_push(frame.container, value);
+    }
+    return null;
+}
+
+// After a value inside `frame`: consumes ',' (and the next key) or the
+// closing bracket. Returns "next", "close" or null on error.
+function _JsonParse_AfterItem(p, frame) {
+    _JsonParse_SkipSpace(p);
+    let closer = 93;
+    let expected = "Expected ',' or ']'";
+    let unterminated = "Unterminated array";
+    if (frame.isObject) {
+        closer = 125;
+        expected = "Expected ',' or '}'";
+        unterminated = "Unterminated object";
+    }
+    if (p.pos >= p.length) {
+        return _JsonParse_Fail(p, unterminated);
+    }
+    if (_JsonParse_Accept(p, closer)) {
+        return "close";
+    }
+    if (!_JsonParse_Accept(p, 44)) {
+        return _JsonParse_Fail(p, expected);
+    }
+    if (frame.isObject && !_JsonParse_Key(p, frame)) {
+        return null;
+    }
+    return "next";
+}
+
+// Parses one value (with everything nested in it). Returns null with p.error
+// set on failure.
+function _JsonParse_Value(p) {
+    // stack[0 .. depth) are the open containers, innermost last.
+    let stack = [];
+    let depth = 0;
+    while (true) {
+        // Read the next value: a scalar, or an opening bracket.
+        if (depth > _Json_maxDepth) {
+            return _JsonParse_Fail(p, "Nesting deeper than 512 levels");
+        }
+        _JsonParse_SkipSpace(p);
+        let b = _JsonParse_Peek(p);
+        if (b < 0) {
+            return _JsonParse_Fail(p, "Unexpected end of input");
+        }
+        let value = null;
+        let complete = true;
+        if (b == 91 || b == 123) {
+            p.closed = null;
+            let frame = _JsonParse_Open(p, b == 123);
+            if (p.error != null) {
+                return null;
+            }
+            if (frame != null) {
+                if (depth == __runtime_array_length(stack)) {
+                    __runtime_array_push(stack, frame);
+                } else {
+                    stack[depth] = frame;
+                }
+                depth = depth + 1;
+                complete = false;
+            } else {
+                value = p.closed;
+            }
+        } else {
+            value = _JsonParse_Scalar(p, b);
+            if (p.error != null) {
+                return null;
+            }
+        }
+        // Attach finished values to their containers, closing as we go.
+        while (complete) {
+            if (depth == 0) {
+                return value;
+            }
+            let frame = stack[depth - 1];
+            _JsonParse_Add(frame, value);
+            let next = _JsonParse_AfterItem(p, frame);
+            if (next == null) {
+                return null;
+            }
+            if (next == "next") {
+                complete = false;
+            } else {
+                value = frame.container;
+                depth = depth - 1;
+            }
+        }
+    }
+    return null;
+}
+
+// ---------------------------------------------------------------------------
+// Public API.
+// ---------------------------------------------------------------------------
+
+// Parses JSON text. Returns [value, error]; the error names the problem and
+// its line and column.
+function Json_Parse(text) {
+    if (__runtime_value_kind(text) != "string") {
+        return [null, "JSON parse error: text must be a string"];
+    }
+    let p = _JsonParse_New(text);
+    let value = _JsonParse_Value(p);
+    if (p.error == null) {
+        _JsonParse_SkipSpace(p);
+        if (p.pos < p.length) {
+            _JsonParse_Fail(p, "Unexpected " + _JsonParse_Describe(_JsonParse_Peek(p)) + " after the value");
+        }
+    }
+    __free_bytes(p.handle);
+    if (p.error != null) {
+        return [null, p.error];
+    }
+    return [value, null];
+}
+
+// true when `text` is a single valid JSON value.
+function Json_IsValid(text) {
+    return Json_Parse(text)[1] == null;
+}

@@ -1,0 +1,202 @@
+// @auto-test
+// @std/process child processes: Process_Run and Process_Spawn against small
+// POSIX tools (echo, cat, sh, sleep, env). Imports come from the barrel.
+
+import {
+    Process_Run, Process_Spawn, ProcessOptions, ProcessResult, ChildProcess, ProcessSignal
+} from "@std/process";
+
+function show(value) {
+    let kind = __runtime_value_kind(value);
+    if (kind == "string") {
+        if (__string_length(value) > 60) {
+            return "<string of " + __int_to_string(__string_length(value)) + " bytes>";
+        }
+        return "\"" + value + "\"";
+    }
+    if (kind == "integer") {
+        return __int_to_string(value);
+    }
+    if (kind == "boolean") {
+        if (value) {
+            return "true";
+        }
+        return "false";
+    }
+    if (kind == "null") {
+        return "null";
+    }
+    return "<" + kind + ">";
+}
+
+function all(checks) {
+    let i = 0;
+    while (i < __runtime_array_length(checks)) {
+        let check = checks[i];
+        if (__runtime_value_kind(check[1]) != __runtime_value_kind(check[2]) || check[1] != check[2]) {
+            return check[0] + ": expected " + show(check[2]) + ", got " + show(check[1]);
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// `unit` repeated until the text is at least `size` bytes (doubling).
+function repeated(unit, size) {
+    let text = unit;
+    while (__string_length(text) < size) {
+        text = text + text;
+    }
+    return text;
+}
+
+function test_run_captures_output_and_status() {
+    let echo = Process_Run(["echo", "hello", "two words"]);
+    let mixed = Process_Run(["sh", "-c", "echo out; echo err >&2; exit 3"]);
+    return all([
+        ["no error", echo[1], null],
+        ["stdout", echo[0].stdout, "hello two words\n"],
+        ["stderr empty", echo[0].stderr, ""],
+        ["exit 0", echo[0].exitCode, 0],
+        ["success", echo[0].success, true],
+        ["no signal", echo[0].signal, null],
+        ["is a ProcessResult", echo[0] instanceof ProcessResult, true],
+        ["stdout of failing command", mixed[0].stdout, "out\n"],
+        ["stderr kept apart", mixed[0].stderr, "err\n"],
+        ["failing exit code is a result, not an error", mixed[1], null],
+        ["exit 3", mixed[0].exitCode, 3],
+        ["not success", mixed[0].success, false]
+    ]);
+}
+
+function test_arguments_are_not_shell_parsed() {
+    let r = Process_Run(["echo", "$HOME; rm -rf /tmp/never", "*"]);
+    return all([
+        ["printed literally", r[0].stdout, "$HOME; rm -rf /tmp/never *\n"]
+    ]);
+}
+
+function test_input_and_large_output() {
+    let small = Process_Run(["cat"], "line 1\nline 2\n");
+    // 1 MiB each way: cat writes back while we are still writing, which
+    // deadlocks unless both pipes are serviced together.
+    let big = repeated("0123456789abcdef", 1048576);
+    let echoed = Process_Run(["cat"], big);
+    // A child that floods stderr before reading any input.
+    let flood = Process_Run(["sh", "-c", "head -c 300000 /dev/zero >&2; cat"], "after the flood");
+    // Pipes carry bytes: NUL goes through unchanged.
+    let h = __alloc_bytes(3);
+    __buffer_set(h, 0, 65);
+    __buffer_set(h, 1, 0);
+    __buffer_set(h, 2, 66);
+    let binary = __bytes_to_string(h, 0, 3);
+    __free_bytes(h);
+    let binaryBack = Process_Run(["cat"], binary);
+    return all([
+        ["small input echoed", small[0].stdout, "line 1\nline 2\n"],
+        ["1 MiB echoed intact", echoed[0].stdout == big, true],
+        ["1 MiB length", __string_length(echoed[0].stdout), 1048576],
+        ["stderr flood read", __string_length(flood[0].stderr), 300000],
+        ["input still delivered", flood[0].stdout, "after the flood"],
+        ["NUL bytes round-trip", binaryBack[0].stdout == binary, true],
+        ["3 bytes", __string_length(binaryBack[0].stdout), 3]
+    ]);
+}
+
+function test_child_that_ignores_its_input() {
+    // `true` exits without reading: the rest of the input is discarded, and
+    // the broken pipe must not kill this process.
+    let r = Process_Run(["true"], repeated("x", 2097152));
+    return all([
+        ["no error", r[1], null],
+        ["exit 0", r[0].exitCode, 0]
+    ]);
+}
+
+function test_options() {
+    let o = new ProcessOptions();
+    o.cwd = "/";
+    o.env = { "ONLY_VAR": "olá" };
+    let r = Process_Run(["/usr/bin/env"], null, o);
+    let cwd = new ProcessOptions();
+    cwd.cwd = "/";
+    let pwd = Process_Run(["pwd"], null, cwd);
+    let quiet = new ProcessOptions();
+    quiet.stdout = "null";
+    let discarded = Process_Run(["echo", "hidden"], null, quiet);
+    return all([
+        ["environment replaced", r[0].stdout, "ONLY_VAR=olá\n"],
+        ["working directory", pwd[0].stdout, "/\n"],
+        ["stdout not piped is null", discarded[0].stdout, null],
+        ["stderr still piped", discarded[0].stderr, ""]
+    ]);
+}
+
+function test_spawn_write_wait() {
+    let spawned = Process_Spawn(["sh", "-c", "read first; read second; echo \"$second $first\""]);
+    let child = spawned[0];
+    let w1 = child.write("world\n");
+    let w2 = child.write("hello\n");
+    let result = child.wait();
+    let again = child.wait();
+    let afterWait = child.write("late");
+    child.dispose();
+    return all([
+        ["spawned", spawned[1], null],
+        ["is a ChildProcess", child instanceof ChildProcess, true],
+        ["pid", child.pid > 0, true],
+        ["first write", w1, null],
+        ["second write", w2, null],
+        ["output", result[0].stdout, "hello world\n"],
+        ["wait is idempotent", again[1] == null && again[0].stdout == result[0].stdout, true],
+        ["stdin closed after wait", afterWait, "The child's stdin is not an open pipe"],
+        ["exited", child.hasExited(), true]
+    ]);
+}
+
+function test_kill() {
+    let child = Process_Spawn(["sleep", "30"])[0];
+    let running = child.hasExited();
+    let killed = child.kill();
+    let result = child.wait();
+    let late = child.kill(ProcessSignal.Kill);
+    child.dispose();
+    let bad = Process_Spawn(["sleep", "30"])[0];
+    let badSignal = bad.kill(0);
+    bad.kill(ProcessSignal.Kill);
+    bad.wait();
+    bad.dispose();
+    return all([
+        ["running before kill", running, false],
+        ["kill", killed, null],
+        ["no exit code", result[0].exitCode, null],
+        ["terminated by SIGTERM", result[0].signal, ProcessSignal.Terminate],
+        ["not success", result[0].success, false],
+        ["kill after exit", late, "The process has already exited"],
+        ["invalid signal", badSignal, "signal must be an integer from 1 to 64"]
+    ]);
+}
+
+function test_validation() {
+    let badMode = new ProcessOptions();
+    badMode.stdout = "file";
+    let badEnv = new ProcessOptions();
+    badEnv.env = { "A=B": "x" };
+    let badEnvValue = new ProcessOptions();
+    badEnvValue.env = { "A": 1 };
+    let noPipe = new ProcessOptions();
+    noPipe.stdin = "null";
+    return all([
+        ["not an array", Process_Run("echo hi")[1], "command must be a non-empty array: [program, arguments...]"],
+        ["empty array", Process_Spawn([])[1], "command must be a non-empty array: [program, arguments...]"],
+        ["non-string element", Process_Run(["echo", 3])[1], "Each command element must be a string"],
+        ["empty program", Process_Run([""])[1], "The program name must not be empty"],
+        ["missing program", Process_Run(["dryad-no-such-program"])[1], "Cannot start 'dryad-no-such-program': no such program"],
+        ["options type", Process_Run(["true"], null, 5)[1], "options must be a ProcessOptions or null"],
+        ["stream mode", Process_Run(["true"], null, badMode)[1], "options.stdout must be \"pipe\", \"inherit\" or \"null\""],
+        ["env name", Process_Run(["true"], null, badEnv)[1], "Environment variable name must not contain '=' or NUL"],
+        ["env value", Process_Run(["true"], null, badEnvValue)[1], "Environment variable value must be a string"],
+        ["input needs a pipe", Process_Run(["cat"], "x", noPipe)[1], "input needs options.stdin = \"pipe\""],
+        ["input type", Process_Run(["cat"], 5)[1], "input must be a string"]
+    ]);
+}

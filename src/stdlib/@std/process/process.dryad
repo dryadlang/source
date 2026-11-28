@@ -4,38 +4,21 @@
 //
 // Functions that can fail return an error string (or [value, error]), like
 // the rest of the stdlib. Process_Exit is the exception: it does not return.
+//
+// This module is also the package barrel: it re-exports the child process
+// API (Process_Run, Process_Spawn, ...) from ./child_process.
 
 import { ArgumentException, DirectoryNotFoundException, IOException } from "@std/core/exceptions";
 import { Text_IndexOf, Text_Slice } from "@std/text";
-
-function _Process_NulChar() {
-    let h = __alloc_bytes(1);
-    __buffer_set(h, 0, 0);
-    let nul = __bytes_to_string(h, 0, 1);
-    __free_bytes(h);
-    return nul;
-}
-
-let _Process_Nul = _Process_NulChar();
-
-function _Process_Contains(text, needle) {
-    return Text_IndexOf(text, needle)[0] >= 0;
-}
-
-// A valid environment variable name: a non-empty string without '=' or NUL.
-// Returns null or an error.
-function _Process_CheckName(name) {
-    if (__runtime_value_kind(name) != "string") {
-        return ArgumentException("Environment variable name must be a string");
-    }
-    if (name == "") {
-        return ArgumentException("Environment variable name must not be empty");
-    }
-    if (_Process_Contains(name, "=") || _Process_Contains(name, _Process_Nul)) {
-        return ArgumentException("Environment variable name must not contain '=' or NUL");
-    }
-    return null;
-}
+import { _Process_CheckName, _Process_CheckCString } from "./internal";
+import {
+    ProcessSignal,
+    ProcessOptions,
+    ProcessResult,
+    ChildProcess,
+    Process_Spawn,
+    Process_Run
+} from "./child_process";
 
 // ---------------------------------------------------------------------------
 // Command line
@@ -85,11 +68,9 @@ function Process_SetEnv(name, value) {
     if (err != null) {
         return err;
     }
-    if (__runtime_value_kind(value) != "string") {
-        return ArgumentException("Environment variable value must be a string");
-    }
-    if (_Process_Contains(value, _Process_Nul)) {
-        return ArgumentException("Environment variable value must not contain NUL");
+    err = _Process_CheckCString(value, "Environment variable value");
+    if (err != null) {
+        return err;
     }
     if (__setenv(name, value) != 0) {
         return IOException("Cannot set environment variable " + name);

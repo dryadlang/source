@@ -519,6 +519,7 @@ void IntrinsicsRegistry::register_all() {
     register_tls_intrinsics();
     register_filesystem_intrinsics();
     register_process_intrinsics();
+    register_child_process_intrinsics();
     register_time_intrinsics();
     register_memory_intrinsics();
     register_string_intrinsics();

@@ -71,6 +71,7 @@ add_library(dryad_runtime STATIC
     src/runtime/intrinsics_tls.cpp
     src/runtime/intrinsics_filesystem.cpp
     src/runtime/intrinsics_process.cpp
+    src/runtime/intrinsics_child_process.cpp
     src/runtime/intrinsics_thread.cpp
     src/runtime/thread_manager.cpp
     src/runtime/event_loop.cpp

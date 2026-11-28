@@ -1,0 +1,46 @@
+// @std/process/internal.dryad
+// Checks shared by the @std/process modules. Internal.
+
+import { ArgumentException } from "@std/core/exceptions";
+import { Text_IndexOf } from "@std/text";
+
+function _Process_NulChar() {
+    let h = __alloc_bytes(1);
+    __buffer_set(h, 0, 0);
+    let nul = __bytes_to_string(h, 0, 1);
+    __free_bytes(h);
+    return nul;
+}
+
+let _Process_Nul = _Process_NulChar();
+
+function _Process_Contains(text, needle) {
+    return Text_IndexOf(text, needle)[0] >= 0;
+}
+
+// A valid environment variable name: a non-empty string without '=' or NUL.
+// Returns null or an error.
+function _Process_CheckName(name) {
+    if (__runtime_value_kind(name) != "string") {
+        return ArgumentException("Environment variable name must be a string");
+    }
+    if (name == "") {
+        return ArgumentException("Environment variable name must not be empty");
+    }
+    if (_Process_Contains(name, "=") || _Process_Contains(name, _Process_Nul)) {
+        return ArgumentException("Environment variable name must not contain '=' or NUL");
+    }
+    return null;
+}
+
+// A string that can become a C string. Returns null or an error naming
+// `what`.
+function _Process_CheckCString(value, what) {
+    if (__runtime_value_kind(value) != "string") {
+        return ArgumentException(what + " must be a string");
+    }
+    if (_Process_Contains(value, _Process_Nul)) {
+        return ArgumentException(what + " must not contain NUL");
+    }
+    return null;
+}

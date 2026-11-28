@@ -99,13 +99,10 @@ void DryadClass::run_constructor(const std::shared_ptr<ClassInstance>& instance,
     }
 
     try {
-        interpreter->execute_block(dryad_ctor->declaration()->body->statements, ctor_env);
-    } catch (const ReturnException&) {
-        // Intentional, not a swallowed error: ReturnException is this
-        // interpreter's control-flow mechanism for an explicit `return;` in
-        // a constructor body (constructors cannot return a value), so
-        // catching it here just means "stop executing the body early" --
-        // there is no error information to report.
+        // An explicit `return;` just ends the constructor body early;
+        // constructors cannot return a value, so the result is discarded.
+        Value ignored;
+        interpreter->execute_function_body(dryad_ctor->declaration()->body->statements, ctor_env, ignored);
     } catch (...) {
         interpreter->set_executing_class(prev_class);
         interpreter->set_in_constructor(prev_in_constructor);

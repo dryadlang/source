@@ -15,16 +15,6 @@
 
 namespace dryad {
 
-class BreakException : public std::exception {
-public:
-    const char* what() const noexcept override { return "break"; }
-};
-
-class ContinueException : public std::exception {
-public:
-    const char* what() const noexcept override { return "continue"; }
-};
-
 class ReturnException : public std::exception {
 public:
     Value value;
@@ -51,6 +41,11 @@ public:
     void execute_statement(Statement* stmt);
     void execute_block(const std::vector<std::unique_ptr<Statement>>& statements,
                       std::shared_ptr<Environment> env);
+    // Runs a function or constructor body. Returns true and sets `result`
+    // when the body executed `return`. A break/continue with no enclosing
+    // loop is an error.
+    bool execute_function_body(const std::vector<std::unique_ptr<Statement>>& statements,
+                               std::shared_ptr<Environment> env, Value& result);
     
     void define_native(const std::string& name, 
                       std::function<Value(const std::vector<Value>&)> func);

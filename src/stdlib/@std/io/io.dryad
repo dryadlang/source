@@ -41,6 +41,9 @@ import {
     MemoryBackend,
     NativeBackend
 } from "@std/io/vfs";
+import { IFileStore } from "@std/io/file_store";
+import { MemoryFileStore } from "@std/io/memory_file_store";
+import { NativeFileStore } from "@std/io/native_file_store";
 import {
     SeekOrigin_Begin,
     SeekOrigin_Current,

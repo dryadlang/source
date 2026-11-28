@@ -50,6 +50,9 @@ function ValidatePath(path) {
     if (path == null || path == "") {
         return ArgumentException("Path cannot be null or empty");
     }
+    if (__runtime_value_kind(path) != "string") {
+        return ArgumentException("Path must be a string");
+    }
     if (_Path_normalize(path) == null) {
         return ArgumentException("Path contains a null byte");
     }

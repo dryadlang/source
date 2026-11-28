@@ -1,33 +1,37 @@
 // @std/io/vfs.dryad
-// Virtual File System interface and implementations
+// Virtual File System: VFS_* functions over a pluggable file store.
 //
-// The VFS provides an abstraction layer over different filesystem backends.
-// Users write against the VFS interface, and the underlying backend can be
-// swapped (real filesystem vs. in-memory for testing).
+// A VFS wraps any IFileStore (@std/io/file_store): MemoryFileStore for tests,
+// NativeFileStore for the real filesystem, or a store from another package.
+// The VFS validates and normalizes paths, then calls the store.
 
 import {
     ArgumentNullException,
     ArgumentException,
     ObjectDisposedException,
-    FileNotFoundException,
     IOException
 } from "@std/core/exceptions";
 
 import { ValidatePath, NormalizePath } from "@std/io/io_errors";
+import { IFileStore } from "@std/io/file_store";
+import { MemoryFileStore } from "@std/io/memory_file_store";
+import { NativeFileStore } from "@std/io/native_file_store";
 
 // ============================================================================
-// Backend Protocol Definition
+// Stores
 // ============================================================================
 
-// FileSystemBackend protocol - all backends implement these methods:
-// - readFile(path: string): string
-// - writeFile(path: string, content: string): void
-// - listDirectory(path: string): array of strings
-// - removeFile(path: string): void
-// - exists(path: string): boolean
-// - mkdir(path: string): void
-// - dispose(): void
+// A new in-memory store (same as `new MemoryFileStore()`).
+function MemoryBackend() {
+    return new MemoryFileStore();
+}
 
+// A store over the real filesystem (same as `new NativeFileStore()`).
+function NativeBackend() {
+    return new NativeFileStore();
+}
+
+// Kept for compatibility: backends are now any IFileStore.
 function FileSystemBackend() {
     return "FileSystemBackend protocol";
 }
@@ -38,7 +42,7 @@ function FileSystemBackend() {
 
 // VFS constructor: Creates a VFS instance with specified backend
 // Parameters:
-//   backend - FileSystemBackend implementation (MemoryBackend or NativeBackend)
+//   backend - any IFileStore (@std/io/file_store): MemoryFileStore, NativeFileStore or your own
 // Returns:
 //   vfs object with backend reference and disposed flag
 function VFS(backend) {
@@ -208,548 +212,100 @@ function VFS_Dispose(vfs) {
 }
 
 // ============================================================================
-// Backend Dispatch Functions
+// Dispatch: validate and normalize paths, then call the store.
 // ============================================================================
-// These functions route to the appropriate backend implementation
 
-function _FileSystemBackend_readFile(backend, path) {
+// Error for a backend that is missing or not an IFileStore, or null.
+function _FileSystemBackend_check(backend) {
     if (backend == null) {
         return ArgumentNullException("backend");
     }
-
-    let pathErr = ValidatePath(path);
-    if (pathErr != null) {
-        return pathErr;
+    if (!(backend instanceof IFileStore)) {
+        return IOException("Backend does not implement IFileStore");
     }
+    return null;
+}
 
-    let normalizedPath = NormalizePath(path);
-    let type = __runtime_object_get(backend, "type");
-    
-    if (type == "memory") {
-        return _MemoryBackend_readFile(backend, normalizedPath);
-    } else if (type == "native") {
-        return _NativeBackend_readFile(backend, normalizedPath);
+function _FileSystemBackend_readFile(backend, path) {
+    let err = _FileSystemBackend_check(backend);
+    if (err == null) {
+        err = ValidatePath(path);
     }
-    
-    return IOException("Unknown backend type: " + type);
+    if (err != null) {
+        return err;
+    }
+    return backend.readFile(NormalizePath(path));
 }
 
 function _FileSystemBackend_writeFile(backend, path, content) {
-    if (backend == null) {
-        return ArgumentNullException("backend");
+    let err = _FileSystemBackend_check(backend);
+    if (err == null) {
+        err = ValidatePath(path);
     }
-
-    let pathErr = ValidatePath(path);
-    if (pathErr != null) {
-        return pathErr;
+    if (err != null) {
+        return err;
     }
-
-    let normalizedPath = NormalizePath(path);
-    let type = __runtime_object_get(backend, "type");
-    
-    if (type == "memory") {
-        return _MemoryBackend_writeFile(backend, normalizedPath, content);
-    } else if (type == "native") {
-        return _NativeBackend_writeFile(backend, normalizedPath, content);
-    }
-    
-    return IOException("Unknown backend type: " + type);
+    return backend.writeFile(NormalizePath(path), content);
 }
 
 function _FileSystemBackend_exists(backend, path) {
-    if (backend == null) {
+    if (_FileSystemBackend_check(backend) != null || ValidatePath(path) != null) {
         return false;
     }
-
-    if (ValidatePath(path) != null) {
-        return false;
-    }
-
-    let normalizedPath = NormalizePath(path);
-    let type = __runtime_object_get(backend, "type");
-    
-    if (type == "memory") {
-        return _MemoryBackend_exists(backend, normalizedPath);
-    } else if (type == "native") {
-        return _NativeBackend_exists(backend, normalizedPath);
-    }
-    
-    return false;
+    return backend.exists(NormalizePath(path));
 }
 
 function _FileSystemBackend_removeFile(backend, path) {
-    if (backend == null) {
-        return ArgumentNullException("backend");
+    let err = _FileSystemBackend_check(backend);
+    if (err == null) {
+        err = ValidatePath(path);
     }
-
-    let pathErr = ValidatePath(path);
-    if (pathErr != null) {
-        return pathErr;
+    if (err != null) {
+        return err;
     }
-
-    let normalizedPath = NormalizePath(path);
-    let type = __runtime_object_get(backend, "type");
-    
-    if (type == "memory") {
-        return _MemoryBackend_removeFile(backend, normalizedPath);
-    } else if (type == "native") {
-        return _NativeBackend_removeFile(backend, normalizedPath);
-    }
-    
-    return IOException("Unknown backend type: " + type);
+    return backend.removeFile(NormalizePath(path));
 }
 
 function _FileSystemBackend_renameFile(backend, oldPath, newPath) {
-    if (backend == null) {
-        return ArgumentNullException("backend");
+    let err = _FileSystemBackend_check(backend);
+    if (err == null) {
+        err = ValidatePath(oldPath);
     }
-
-    let oldPathErr = ValidatePath(oldPath);
-    if (oldPathErr != null) {
-        return oldPathErr;
+    if (err == null) {
+        err = ValidatePath(newPath);
     }
-    let newPathErr = ValidatePath(newPath);
-    if (newPathErr != null) {
-        return newPathErr;
+    if (err != null) {
+        return err;
     }
-
-    let normalizedOldPath = NormalizePath(oldPath);
-    let normalizedNewPath = NormalizePath(newPath);
-    let type = __runtime_object_get(backend, "type");
-    
-    if (type == "memory") {
-        return _MemoryBackend_renameFile(backend, normalizedOldPath, normalizedNewPath);
-    } else if (type == "native") {
-        return _NativeBackend_renameFile(backend, normalizedOldPath, normalizedNewPath);
-    }
-    
-    return IOException("Unknown backend type: " + type);
+    return backend.renameFile(NormalizePath(oldPath), NormalizePath(newPath));
 }
 
 function _FileSystemBackend_listDirectory(backend, path) {
-    if (backend == null) {
-        return [];
-    }
-
     if (path == null || path == "") {
         path = "/";
     }
-    if (ValidatePath(path) != null) {
+    if (_FileSystemBackend_check(backend) != null || ValidatePath(path) != null) {
         return [];
     }
-
-    let normalizedPath = NormalizePath(path);
-    let type = __runtime_object_get(backend, "type");
-    
-    if (type == "memory") {
-        return _MemoryBackend_listDirectory(backend, normalizedPath);
-    } else if (type == "native") {
-        return _NativeBackend_listDirectory(backend, normalizedPath);
-    }
-    
-    return [];
+    return backend.listDirectory(NormalizePath(path));
 }
 
 function _FileSystemBackend_mkdir(backend, path) {
-    if (backend == null) {
-        return ArgumentNullException("backend");
+    let err = _FileSystemBackend_check(backend);
+    if (err == null) {
+        err = ValidatePath(path);
     }
-
-    let pathErr = ValidatePath(path);
-    if (pathErr != null) {
-        return pathErr;
+    if (err != null) {
+        return err;
     }
-
-    let normalizedPath = NormalizePath(path);
-    let type = __runtime_object_get(backend, "type");
-    
-    if (type == "memory") {
-        return _MemoryBackend_mkdir(backend, normalizedPath);
-    } else if (type == "native") {
-        return _NativeBackend_mkdir(backend, normalizedPath);
-    }
-    
-    return IOException("Unknown backend type: " + type);
+    return backend.mkdir(NormalizePath(path));
 }
 
 function _FileSystemBackend_dispose(backend) {
-    if (backend == null) {
+    if (_FileSystemBackend_check(backend) != null) {
         return null;
     }
-    
-    let type = __runtime_object_get(backend, "type");
-    
-    if (type == "memory") {
-        return _MemoryBackend_dispose(backend);
-    } else if (type == "native") {
-        return _NativeBackend_dispose(backend);
-    }
-    
-    return null;
-}
-
-// ============================================================================
-// MemoryBackend - In-memory filesystem for testing
-// ============================================================================
-// Stores files in a key-value map: path -> content
-// No actual filesystem I/O, useful for testing and development
-
-function MemoryBackend() {
-    let backend = __runtime_create_object();
-    __runtime_object_set(backend, "type", "memory");
-    __runtime_object_set(backend, "files", __runtime_create_object());
-    __runtime_object_set(backend, "disposed", false);
-    return backend;
-}
-
-// _MemoryBackend_readFile - Read file from memory storage
-function _MemoryBackend_readFile(backend, path) {
-    if (path == null || path == "") {
-        return FileNotFoundException("Invalid path");
-    }
-    
-    let disposed = __runtime_object_get(backend, "disposed");
-    if (disposed) {
-        return ObjectDisposedException("MemoryBackend");
-    }
-    
-    let files = __runtime_object_get(backend, "files");
-    let content = __runtime_object_get(files, path);
-    
-    if (content == null) {
-        return FileNotFoundException("File not found: " + path);
-    }
-    
-    return content;
-}
-
-// _MemoryBackend_writeFile - Write file to memory storage
-function _MemoryBackend_writeFile(backend, path, content) {
-    if (path == null || path == "") {
-        return ArgumentException("Path cannot be empty");
-    }
-    
-    let disposed = __runtime_object_get(backend, "disposed");
-    if (disposed) {
-        return ObjectDisposedException("MemoryBackend");
-    }
-    
-    let files = __runtime_object_get(backend, "files");
-    __runtime_object_set(files, path, content);
-    return null;
-}
-
-// _MemoryBackend_exists - Check if file exists in memory storage
-function _MemoryBackend_exists(backend, path) {
-    if (path == null || path == "") {
-        return false;
-    }
-    
-    let disposed = __runtime_object_get(backend, "disposed");
-    if (disposed) {
-        return false;
-    }
-    
-    let files = __runtime_object_get(backend, "files");
-    let content = __runtime_object_get(files, path);
-    
-    return content != null;
-}
-
-// _MemoryBackend_removeFile - Delete file from memory storage
-function _MemoryBackend_removeFile(backend, path) {
-    if (path == null || path == "") {
-        return ArgumentException("Path cannot be empty");
-    }
-    
-    let disposed = __runtime_object_get(backend, "disposed");
-    if (disposed) {
-        return ObjectDisposedException("MemoryBackend");
-    }
-    
-    let files = __runtime_object_get(backend, "files");
-    let exists = __runtime_object_get(files, path);
-    
-    if (exists == null) {
-        return FileNotFoundException("File not found: " + path);
-    }
-    
-    __runtime_object_set(files, path, null);
-    return null;
-}
-
-// _MemoryBackend_renameFile - Move file to a new key in memory storage
-function _MemoryBackend_renameFile(backend, oldPath, newPath) {
-    if (oldPath == null || oldPath == "") {
-        return ArgumentException("Old path cannot be empty");
-    }
-    if (newPath == null || newPath == "") {
-        return ArgumentException("New path cannot be empty");
-    }
-    
-    let disposed = __runtime_object_get(backend, "disposed");
-    if (disposed) {
-        return ObjectDisposedException("MemoryBackend");
-    }
-    
-    let files = __runtime_object_get(backend, "files");
-    let content = __runtime_object_get(files, oldPath);
-    
-    if (content == null) {
-        return FileNotFoundException("File not found: " + oldPath);
-    }
-    
-    __runtime_object_set(files, newPath, content);
-    __runtime_object_set(files, oldPath, null);
-    return null;
-}
-
-// _MemoryBackend_listDirectory - List files under path
-function _MemoryBackend_listDirectory(backend, path) {
-    if (path == null || path == "") {
-        path = "/";
-    }
-    
-    let disposed = __runtime_object_get(backend, "disposed");
-    if (disposed) {
-        return [];
-    }
-    
-    let files = __runtime_object_get(backend, "files");
-    let keys = __runtime_object_keys(files);
-    let result = [];
-    let i = 0;
-    let n = __runtime_array_length(keys);
-    while (i < n) {
-        let key = keys[i];
-        let keep = false;
-        if (path == "/") {
-            keep = true;
-        } else {
-            if (key == path) {
-                keep = true;
-            } else {
-                keep = __string_starts_with(key, path + "/");
-            }
-        }
-        if (keep) {
-            if (__runtime_object_get(files, key) != null) {
-                __runtime_array_push(result, key);
-            }
-        }
-        i = i + 1;
-    }
-    
-    return result;
-}
-
-// _MemoryBackend_mkdir - Create directory (no-op for in-memory backend)
-function _MemoryBackend_mkdir(backend, path) {
-    if (path == null || path == "") {
-        return ArgumentException("Path cannot be empty");
-    }
-    
-    let disposed = __runtime_object_get(backend, "disposed");
-    if (disposed) {
-        return ObjectDisposedException("MemoryBackend");
-    }
-    
-    // In-memory backend doesn't need explicit directory creation
-    // Files are stored flat with full paths
-    return null;
-}
-
-// _MemoryBackend_dispose - Clean up memory backend resources
-function _MemoryBackend_dispose(backend) {
-    if (backend == null) {
-        return null;
-    }
-    
-    let disposed = __runtime_object_get(backend, "disposed");
-    if (disposed) {
-        return null;
-    }
-    
-    __runtime_object_set(backend, "disposed", true);
-    __runtime_object_set(backend, "files", null);
-    return null;
-}
-
-// ============================================================================
-// NativeBackend - OS filesystem operations
-// ============================================================================
-// Wraps platform filesystem syscalls (__open_read/write, __read, __write, ...)
-
-function NativeBackend() {
-    let backend = __runtime_create_object();
-    __runtime_object_set(backend, "type", "native");
-    __runtime_object_set(backend, "disposed", false);
-    return backend;
-}
-
-// _NativeBackend_readFile - Read from real filesystem
-function _NativeBackend_readFile(backend, path) {
-    if (path == null || path == "") {
-        return FileNotFoundException("Invalid path");
-    }
-    
-    let disposed = __runtime_object_get(backend, "disposed");
-    if (disposed) {
-        return ObjectDisposedException("NativeBackend");
-    }
-
-    let size = __filesize(path);
-    if (size < 0) {
-        return FileNotFoundException("File not found: " + path);
-    }
-
-    let fd = __open_read(path);
-    if (fd < 0) {
-        return FileNotFoundException("File not found: " + path);
-    }
-
-    let content = "";
-    if (size > 0) {
-        content = __read(fd, size);
-        if (__runtime_value_kind(content) != "string") {
-            __close(fd);
-            return IOException("Failed to read file: " + path);
-        }
-    }
-    __close(fd);
-    return content;
-}
-
-// _NativeBackend_writeFile - Write to real filesystem
-function _NativeBackend_writeFile(backend, path, content) {
-    if (path == null || path == "") {
-        return ArgumentException("Path cannot be empty");
-    }
-    
-    let disposed = __runtime_object_get(backend, "disposed");
-    if (disposed) {
-        return ObjectDisposedException("NativeBackend");
-    }
-
-    let fd = __open_write(path);
-    if (fd < 0) {
-        return IOException("Failed to open file for writing: " + path);
-    }
-
-    let written = __write(fd, content);
-    __close(fd);
-    if (written != __string_length(content)) {
-        return IOException("Failed to write file: " + path);
-    }
-    return null;
-}
-
-// _NativeBackend_exists - Check if file exists on real filesystem
-function _NativeBackend_exists(backend, path) {
-    if (path == null || path == "") {
-        return false;
-    }
-    
-    let disposed = __runtime_object_get(backend, "disposed");
-    if (disposed) {
-        return false;
-    }
-
-    return __exists(path);
-}
-
-// _NativeBackend_removeFile - Delete from real filesystem
-function _NativeBackend_removeFile(backend, path) {
-    if (path == null || path == "") {
-        return ArgumentException("Path cannot be empty");
-    }
-    
-    let disposed = __runtime_object_get(backend, "disposed");
-    if (disposed) {
-        return ObjectDisposedException("NativeBackend");
-    }
-
-    if (!__exists(path)) {
-        return FileNotFoundException("File not found: " + path);
-    }
-
-    let result = __unlink(path);
-    if (result < 0) {
-        return IOException("Failed to remove file: " + path);
-    }
-    return null;
-}
-
-// _NativeBackend_renameFile - Rename/move a file on the real filesystem
-function _NativeBackend_renameFile(backend, oldPath, newPath) {
-    if (oldPath == null || oldPath == "") {
-        return ArgumentException("Old path cannot be empty");
-    }
-    if (newPath == null || newPath == "") {
-        return ArgumentException("New path cannot be empty");
-    }
-    
-    let disposed = __runtime_object_get(backend, "disposed");
-    if (disposed) {
-        return ObjectDisposedException("NativeBackend");
-    }
-
-    if (!__exists(oldPath)) {
-        return FileNotFoundException("File not found: " + oldPath);
-    }
-
-    let result = __rename(oldPath, newPath);
-    if (result < 0) {
-        return IOException("Failed to rename file: " + oldPath + " -> " + newPath);
-    }
-    return null;
-}
-
-// _NativeBackend_listDirectory - List files on real filesystem
-function _NativeBackend_listDirectory(backend, path) {
-    if (path == null || path == "") {
-        path = ".";
-    }
-    
-    let disposed = __runtime_object_get(backend, "disposed");
-    if (disposed) {
-        return [];
-    }
-
-    return __readdir(path);
-}
-
-// _NativeBackend_mkdir - Create directory on real filesystem
-function _NativeBackend_mkdir(backend, path) {
-    if (path == null || path == "") {
-        return ArgumentException("Path cannot be empty");
-    }
-    
-    let disposed = __runtime_object_get(backend, "disposed");
-    if (disposed) {
-        return ObjectDisposedException("NativeBackend");
-    }
-
-    let result = __mkdir(path);
-    if (result < 0) {
-        return IOException("Failed to create directory: " + path);
-    }
-    return null;
-}
-
-// _NativeBackend_dispose - Clean up native backend resources
-function _NativeBackend_dispose(backend) {
-    if (backend == null) {
-        return null;
-    }
-    
-    let disposed = __runtime_object_get(backend, "disposed");
-    if (disposed) {
-        return null;
-    }
-    
-    __runtime_object_set(backend, "disposed", true);
-    return null;
+    return backend.dispose();
 }
 
 // Deprecated pre-convention names, kept so existing code keeps working.

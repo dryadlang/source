@@ -1,0 +1,120 @@
+// @std/io/memory_file_store.dryad
+// MemoryFileStore: an IFileStore that keeps files in memory (path -> content),
+// for tests and tools. Directories are implicit; mkdir succeeds.
+
+import {
+    ArgumentException,
+    ObjectDisposedException,
+    FileNotFoundException
+} from "@std/core/exceptions";
+import { IFileStore } from "@std/io/file_store";
+
+class MemoryFileStore implements IFileStore {
+    constructor() {
+        this._files = __runtime_create_object();
+        this._disposed = false;
+    }
+
+    // Error for an empty path or a disposed store, or null.
+    _check(path, emptyError) {
+        if (path == null || path == "") {
+            return emptyError;
+        }
+        if (this._disposed) {
+            return ObjectDisposedException("MemoryBackend");
+        }
+        return null;
+    }
+
+    readFile(path) {
+        let err = this._check(path, FileNotFoundException("Invalid path"));
+        if (err != null) {
+            return err;
+        }
+        let content = __runtime_object_get(this._files, path);
+        if (content == null) {
+            return FileNotFoundException("File not found: " + path);
+        }
+        return content;
+    }
+
+    writeFile(path, content) {
+        let err = this._check(path, ArgumentException("Path cannot be empty"));
+        if (err != null) {
+            return err;
+        }
+        __runtime_object_set(this._files, path, content);
+        return null;
+    }
+
+    exists(path) {
+        if (this._check(path, false) != null) {
+            return false;
+        }
+        return __runtime_object_get(this._files, path) != null;
+    }
+
+    removeFile(path) {
+        let err = this._check(path, ArgumentException("Path cannot be empty"));
+        if (err != null) {
+            return err;
+        }
+        if (__runtime_object_get(this._files, path) == null) {
+            return FileNotFoundException("File not found: " + path);
+        }
+        __runtime_object_set(this._files, path, null);
+        return null;
+    }
+
+    renameFile(oldPath, newPath) {
+        let err = this._check(oldPath, ArgumentException("Old path cannot be empty"));
+        if (err == null) {
+            err = this._check(newPath, ArgumentException("New path cannot be empty"));
+        }
+        if (err != null) {
+            return err;
+        }
+        let content = __runtime_object_get(this._files, oldPath);
+        if (content == null) {
+            return FileNotFoundException("File not found: " + oldPath);
+        }
+        __runtime_object_set(this._files, newPath, content);
+        __runtime_object_set(this._files, oldPath, null);
+        return null;
+    }
+
+    // Every stored path equal to `path` or below it ("/" lists everything).
+    listDirectory(path) {
+        if (path == null || path == "") {
+            path = "/";
+        }
+        if (this._disposed) {
+            return [];
+        }
+        let keys = __runtime_object_keys(this._files);
+        let result = [];
+        let i = 0;
+        let n = __runtime_array_length(keys);
+        while (i < n) {
+            let key = keys[i];
+            let inside = path == "/" || key == path || __string_starts_with(key, path + "/");
+            if (inside && __runtime_object_get(this._files, key) != null) {
+                __runtime_array_push(result, key);
+            }
+            i = i + 1;
+        }
+        return result;
+    }
+
+    mkdir(path) {
+        return this._check(path, ArgumentException("Path cannot be empty"));
+    }
+
+    dispose() {
+        if (!this._disposed) {
+            this._disposed = true;
+            this._files = null;
+        }
+        return null;
+    }
+}

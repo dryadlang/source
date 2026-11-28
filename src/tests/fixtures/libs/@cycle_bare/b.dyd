@@ -1,0 +1,3 @@
+import "@cycle_bare/a";
+
+export let b_ready = true;

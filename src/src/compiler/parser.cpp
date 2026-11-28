@@ -1190,8 +1190,19 @@ std::unique_ptr<ImportDeclaration> Parser::parse_named_import_list(const std::st
     return std::make_unique<ImportDeclaration>(std::move(names), "", SourceLocation());
 }
 
+// import { a, b } from "module";   binds the listed names
+// import "module";                 runs the module for its side effects
+//                                  (registrations, setup) and binds nothing
 std::unique_ptr<Statement> Parser::parse_import_declaration() {
     SourceLocation loc = previous().location;
+    if (match(TokenType::StringLiteral)) {
+        std::string module_path = previous().lexeme;
+        consume(TokenType::Semicolon, "Expected ';' after import declaration");
+        return std::make_unique<ImportDeclaration>(std::vector<std::string>{}, std::move(module_path), loc);
+    }
+    if (!check(TokenType::LeftBrace)) {
+        consume(TokenType::LeftBrace, "Expected '{' or a module path string after 'import'");  // throws
+    }
     auto list_stmt = parse_named_import_list("Expected '}' after import list");
     auto* import_stmt = static_cast<ImportDeclaration*>(list_stmt.get());
     std::vector<std::string> names = std::move(import_stmt->names);

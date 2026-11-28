@@ -1,6 +1,8 @@
 // @std/collections.dryad
-// Barrel module for collection types
+// Barrel module: List, Map, Set, Queue and the collection contracts
+// (ICountable, ISequence, IKeyed). Import from "@std/collections".
 
+import { ICountable, ISequence, IKeyed } from "@std/collections/contracts";
 import {
     List
 } from "@std/collections/list";

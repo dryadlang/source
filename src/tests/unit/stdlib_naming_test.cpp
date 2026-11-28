@@ -100,6 +100,13 @@ TEST(StdlibNamingTest, DeprecatedAliasesResolveToTheirReplacement) {
         interp.execute(program.get());
         const Value old_value = interp.global_env()->get(alias.old_name);
         const Value new_value = interp.global_env()->get(alias.new_name);
+        // Aliases point at functions, or at classes/interfaces (contracts
+        // renamed, e.g. IDisposable -> IResource).
+        if (new_value.is_class()) {
+            ASSERT_TRUE(old_value.is_class());
+            EXPECT_EQ(old_value.as_class().get(), new_value.as_class().get());
+            continue;
+        }
         ASSERT_TRUE(old_value.is_function());
         ASSERT_TRUE(new_value.is_function());
         EXPECT_EQ(old_value.as_function().get(), new_value.as_function().get());
@@ -162,7 +169,7 @@ TEST(StdlibNamingTest, BarrelsExportTheWholePublicApi) {
     Interpreter interp;
     interp.set_stdlib_root(DRYAD_STDLIB_DIR);
     // bytes and text are single-module packages: the module is the barrel.
-    for (const std::string package : {"core", "buffers", "io", "async", "net"}) {
+    for (const std::string package : {"core", "buffers", "io", "async", "net", "collections"}) {
         std::vector<std::string> names;
         for (const auto& path : stdlib_files()) {
             const std::string module = module_of(path);

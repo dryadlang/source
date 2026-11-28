@@ -1,0 +1,775 @@
+// @std/data/memory/parser.dryad
+// Parser for the memory provider's SQL dialect. Internal.
+//
+// Statements: CREATE TABLE, DROP TABLE, INSERT, SELECT, UPDATE, DELETE (one
+// per call, an optional trailing ;). See docs/stdlib/data.md for the grammar.
+// Statement and expression nodes are _MemSqlNode instances with a `kind`
+// and kind-specific fields. Names are matched case-insensitively: nodes keep
+// the lower-case form in `name` and the written form in `text`.
+
+import { Text_ToLowerAscii } from "@std/text";
+import { _MemSqlToken, _MemSql_Error, _MemSql_Tokenize } from "@std/data/memory/lexer";
+
+class _MemSqlNode {
+    constructor(kind, start) {
+        this.kind = kind;
+        this.start = start;
+        this.stop = start;
+    }
+}
+
+// Words that end or start an expression, so they cannot name a column.
+let _MemSql_Reserved = [
+    "SELECT", "FROM", "WHERE", "AND", "OR", "NOT", "NULL", "TRUE", "FALSE", "IS",
+    "AS", "ORDER", "BY", "LIMIT", "OFFSET", "VALUES", "SET", "ASC", "DESC"
+];
+
+// Nesting allowed for parentheses, NOT and unary minus. The interpreter's
+// call depth is limited, and every level costs several calls.
+let _MemSql_MaxDepth = 20;
+let _MemSql_MaxHeight = 48;
+
+function _MemSql_IsReserved(upper) {
+    let i = 0;
+    while (i < __runtime_array_length(_MemSql_Reserved)) {
+        if (_MemSql_Reserved[i] == upper) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+function _MemSql_Describe(token) {
+    if (token.kind == "end") {
+        return "end of statement";
+    }
+    return "'" + token.text + "'";
+}
+
+function _MemSql_Lower(text) {
+    return Text_ToLowerAscii(text)[0];
+}
+
+class _MemSqlParser {
+    constructor(sql, tokens) {
+        this.sql = sql;
+        this.tokens = tokens;
+        this.pos = 0;
+        this.err = null;
+        this.depth = 0;
+        this.params = 0;
+    }
+
+    peek() {
+        return this.tokens[this.pos];
+    }
+
+    // The token before the current one (the last consumed).
+    previous() {
+        if (this.pos == 0) {
+            return this.tokens[0];
+        }
+        return this.tokens[this.pos - 1];
+    }
+
+    advance() {
+        let token = this.tokens[this.pos];
+        if (token.kind != "end") {
+            this.pos = this.pos + 1;
+        }
+        return token;
+    }
+
+    fail(token, message) {
+        if (this.err == null) {
+            this.err = _MemSql_Error(token.start, message);
+        }
+        return null;
+    }
+
+    expected(what) {
+        return this.fail(this.peek(), "expected " + what + ", found " + _MemSql_Describe(this.peek()));
+    }
+
+    // Keywords are unquoted words; a "quoted" word has an empty `upper`.
+    isKeyword(word) {
+        let token = this.peek();
+        return token.kind == "word" && token.upper == word;
+    }
+
+    acceptKeyword(word) {
+        if (this.isKeyword(word)) {
+            this.advance();
+            return true;
+        }
+        return false;
+    }
+
+    expectKeyword(word) {
+        if (this.acceptKeyword(word)) {
+            return true;
+        }
+        this.expected(word);
+        return false;
+    }
+
+    isOp(op) {
+        let token = this.peek();
+        return token.kind == "op" && token.text == op;
+    }
+
+    acceptOp(op) {
+        if (this.isOp(op)) {
+            this.advance();
+            return true;
+        }
+        return false;
+    }
+
+    expectOp(op) {
+        if (this.acceptOp(op)) {
+            return true;
+        }
+        this.expected("'" + op + "'");
+        return false;
+    }
+
+    // A table or column name: [lower, written], or null after an error.
+    name(what) {
+        let token = this.peek();
+        if (token.kind == "word" && !_MemSql_IsReserved(token.upper)) {
+            this.advance();
+            return [_MemSql_Lower(token.text), token.text];
+        }
+        return this.expected(what + " name");
+    }
+
+    // Wraps up a node: records where it ends and how deep its expression
+    // tree is. Evaluation recurses once per level, and the interpreter's call
+    // depth is limited, so a chain like `a AND b AND ...` is capped too.
+    finish(node) {
+        node.stop = this.previous().stop;
+        let height = 0;
+        if (node.a != null) {
+            height = node.a.height;
+        }
+        if (node.b != null && node.b.height > height) {
+            height = node.b.height;
+        }
+        node.height = height + 1;
+        if (node.height > _MemSql_MaxHeight) {
+            this.fail(this.tokens[0], "expression too complex (more than " + __int_to_string(_MemSql_MaxHeight) + " levels)");
+        }
+        return node;
+    }
+
+    // ---- expressions ------------------------------------------------------
+
+    enter() {
+        this.depth = this.depth + 1;
+        if (this.depth > _MemSql_MaxDepth) {
+            this.fail(this.peek(), "expression nested too deeply");
+            return false;
+        }
+        return true;
+    }
+
+    leave() {
+        this.depth = this.depth - 1;
+        return null;
+    }
+
+    expression() {
+        return this.orExpression();
+    }
+
+    binary(op, left, right) {
+        let node = new _MemSqlNode("binary", left.start);
+        node.op = op;
+        node.a = left;
+        node.b = right;
+        return this.finish(node);
+    }
+
+    orExpression() {
+        let left = this.andExpression();
+        while (this.err == null && this.acceptKeyword("OR")) {
+            let right = this.andExpression();
+            if (this.err != null) {
+                return null;
+            }
+            left = this.binary("OR", left, right);
+        }
+        return left;
+    }
+
+    andExpression() {
+        let left = this.notExpression();
+        while (this.err == null && this.acceptKeyword("AND")) {
+            let right = this.notExpression();
+            if (this.err != null) {
+                return null;
+            }
+            left = this.binary("AND", left, right);
+        }
+        return left;
+    }
+
+    notExpression() {
+        let start = this.peek().start;
+        if (this.acceptKeyword("NOT")) {
+            if (!this.enter()) {
+                return null;
+            }
+            let operand = this.notExpression();
+            this.leave();
+            if (this.err != null) {
+                return null;
+            }
+            let node = new _MemSqlNode("unary", start);
+            node.op = "NOT";
+            node.a = operand;
+            return this.finish(node);
+        }
+        return this.comparison();
+    }
+
+    comparison() {
+        let left = this.additive();
+        if (this.err != null) {
+            return null;
+        }
+        if (this.acceptKeyword("IS")) {
+            let node = new _MemSqlNode("isnull", left.start);
+            node.a = left;
+            node.negate = this.acceptKeyword("NOT");
+            if (!this.expectKeyword("NULL")) {
+                return null;
+            }
+            return this.finish(node);
+        }
+        let ops = ["=", "<>", "!=", "<", "<=", ">", ">="];
+        let i = 0;
+        while (i < __runtime_array_length(ops)) {
+            if (this.acceptOp(ops[i])) {
+                let right = this.additive();
+                if (this.err != null) {
+                    return null;
+                }
+                let op = ops[i];
+                if (op == "!=") {
+                    op = "<>";
+                }
+                return this.binary(op, left, right);
+            }
+            i = i + 1;
+        }
+        return left;
+    }
+
+    additive() {
+        let left = this.multiplicative();
+        while (this.err == null && (this.isOp("+") || this.isOp("-"))) {
+            let op = this.advance().text;
+            let right = this.multiplicative();
+            if (this.err != null) {
+                return null;
+            }
+            left = this.binary(op, left, right);
+        }
+        return left;
+    }
+
+    multiplicative() {
+        let left = this.unary();
+        while (this.err == null && (this.isOp("*") || this.isOp("/"))) {
+            let op = this.advance().text;
+            let right = this.unary();
+            if (this.err != null) {
+                return null;
+            }
+            left = this.binary(op, left, right);
+        }
+        return left;
+    }
+
+    unary() {
+        let start = this.peek().start;
+        if (this.acceptOp("-")) {
+            if (!this.enter()) {
+                return null;
+            }
+            let operand = this.unary();
+            this.leave();
+            if (this.err != null) {
+                return null;
+            }
+            let node = new _MemSqlNode("unary", start);
+            node.op = "-";
+            node.a = operand;
+            return this.finish(node);
+        }
+        return this.primary();
+    }
+
+    literal(token, value) {
+        this.advance();
+        let node = new _MemSqlNode("literal", token.start);
+        node.value = value;
+        return this.finish(node);
+    }
+
+    primary() {
+        let token = this.peek();
+        if (token.kind == "number" || token.kind == "string") {
+            return this.literal(token, token.value);
+        }
+        if (token.kind == "param") {
+            this.advance();
+            let node = new _MemSqlNode("param", token.start);
+            node.index = this.params;
+            this.params = this.params + 1;
+            return this.finish(node);
+        }
+        if (this.isKeyword("NULL")) {
+            return this.literal(token, null);
+        }
+        if (this.isKeyword("TRUE")) {
+            return this.literal(token, true);
+        }
+        if (this.isKeyword("FALSE")) {
+            return this.literal(token, false);
+        }
+        if (this.isOp("(")) {
+            if (!this.enter()) {
+                return null;
+            }
+            this.advance();
+            let inner = this.expression();
+            this.leave();
+            if (this.err != null || !this.expectOp(")")) {
+                return null;
+            }
+            let node = new _MemSqlNode("group", token.start);
+            node.a = inner;
+            return this.finish(node);
+        }
+        if (this.isKeyword("COUNT") && this.tokens[this.pos + 1].kind == "op" && this.tokens[this.pos + 1].text == "(") {
+            return this.fail(token, "COUNT(*) is only allowed as the whole SELECT list");
+        }
+        let column = this.name("column");
+        if (column == null) {
+            return null;
+        }
+        let node = new _MemSqlNode("column", token.start);
+        node.name = column[0];
+        node.text = column[1];
+        return this.finish(node);
+    }
+
+    // ---- statements -------------------------------------------------------
+
+    statement() {
+        let token = this.peek();
+        let node = null;
+        if (this.acceptKeyword("SELECT")) {
+            node = this.select(token);
+        } else if (this.acceptKeyword("INSERT")) {
+            node = this.insert(token);
+        } else if (this.acceptKeyword("UPDATE")) {
+            node = this.update(token);
+        } else if (this.acceptKeyword("DELETE")) {
+            node = this.deleteStatement(token);
+        } else if (this.acceptKeyword("CREATE")) {
+            node = this.create(token);
+        } else if (this.acceptKeyword("DROP")) {
+            node = this.drop(token);
+        } else {
+            return this.expected("SELECT, INSERT, UPDATE, DELETE, CREATE or DROP");
+        }
+        if (this.err != null) {
+            return null;
+        }
+        this.acceptOp(";");
+        if (this.peek().kind != "end") {
+            if (this.previous().text == ";") {
+                return this.fail(this.peek(), "only one statement per call");
+            }
+            return this.expected("end of statement");
+        }
+        node.params = this.params;
+        return node;
+    }
+
+    // A column type: INTEGER, REAL, TEXT or BOOLEAN (and common synonyms).
+    columnType() {
+        let token = this.peek();
+        if (token.kind != "word") {
+            return this.expected("column type");
+        }
+        let types = [
+            ["INTEGER", "INTEGER"], ["INT", "INTEGER"], ["BIGINT", "INTEGER"],
+            ["REAL", "REAL"], ["FLOAT", "REAL"], ["DOUBLE", "REAL"],
+            ["TEXT", "TEXT"], ["VARCHAR", "TEXT"], ["STRING", "TEXT"],
+            ["BOOLEAN", "BOOLEAN"], ["BOOL", "BOOLEAN"]
+        ];
+        let i = 0;
+        while (i < __runtime_array_length(types)) {
+            if (token.upper == types[i][0]) {
+                this.advance();
+                // VARCHAR(n): the length is accepted and not enforced.
+                if (types[i][0] == "VARCHAR" && this.acceptOp("(")) {
+                    if (this.peek().kind != "number") {
+                        return this.expected("length");
+                    }
+                    this.advance();
+                    if (!this.expectOp(")")) {
+                        return null;
+                    }
+                }
+                return types[i][1];
+            }
+            i = i + 1;
+        }
+        return this.fail(token, "unknown column type '" + token.text + "' (use INTEGER, REAL, TEXT or BOOLEAN)");
+    }
+
+    create(token) {
+        if (!this.expectKeyword("TABLE")) {
+            return null;
+        }
+        let node = new _MemSqlNode("create", token.start);
+        node.ifNotExists = false;
+        if (this.acceptKeyword("IF")) {
+            if (!this.expectKeyword("NOT") || !this.expectKeyword("EXISTS")) {
+                return null;
+            }
+            node.ifNotExists = true;
+        }
+        let table = this.name("table");
+        if (table == null || !this.expectOp("(")) {
+            return null;
+        }
+        node.table = table[0];
+        node.text = table[1];
+        node.columns = [];
+        let more = true;
+        while (more) {
+            let column = this.name("column");
+            if (column == null) {
+                return null;
+            }
+            let definition = new _MemSqlNode("column", 0);
+            definition.name = column[0];
+            definition.text = column[1];
+            definition.type = this.columnType();
+            if (this.err != null) {
+                return null;
+            }
+            definition.primary = false;
+            definition.notNull = false;
+            let constraints = true;
+            while (constraints) {
+                if (this.acceptKeyword("PRIMARY")) {
+                    if (!this.expectKeyword("KEY")) {
+                        return null;
+                    }
+                    definition.primary = true;
+                } else if (this.acceptKeyword("NOT")) {
+                    if (!this.expectKeyword("NULL")) {
+                        return null;
+                    }
+                    definition.notNull = true;
+                } else {
+                    constraints = false;
+                }
+            }
+            __runtime_array_push(node.columns, definition);
+            more = this.acceptOp(",");
+        }
+        if (!this.expectOp(")")) {
+            return null;
+        }
+        return this.finish(node);
+    }
+
+    drop(token) {
+        if (!this.expectKeyword("TABLE")) {
+            return null;
+        }
+        let node = new _MemSqlNode("drop", token.start);
+        node.ifExists = false;
+        if (this.acceptKeyword("IF")) {
+            if (!this.expectKeyword("EXISTS")) {
+                return null;
+            }
+            node.ifExists = true;
+        }
+        let table = this.name("table");
+        if (table == null) {
+            return null;
+        }
+        node.table = table[0];
+        node.text = table[1];
+        return this.finish(node);
+    }
+
+    // ( expr, ... )
+    valueList() {
+        if (!this.expectOp("(")) {
+            return null;
+        }
+        let values = [];
+        let more = true;
+        while (more) {
+            let value = this.expression();
+            if (this.err != null) {
+                return null;
+            }
+            __runtime_array_push(values, value);
+            more = this.acceptOp(",");
+        }
+        if (!this.expectOp(")")) {
+            return null;
+        }
+        return values;
+    }
+
+    insert(token) {
+        if (!this.expectKeyword("INTO")) {
+            return null;
+        }
+        let node = new _MemSqlNode("insert", token.start);
+        let table = this.name("table");
+        if (table == null) {
+            return null;
+        }
+        node.table = table[0];
+        node.text = table[1];
+        node.columns = null;
+        if (this.acceptOp("(")) {
+            node.columns = [];
+            let more = true;
+            while (more) {
+                let column = this.name("column");
+                if (column == null) {
+                    return null;
+                }
+                __runtime_array_push(node.columns, column);
+                more = this.acceptOp(",");
+            }
+            if (!this.expectOp(")")) {
+                return null;
+            }
+        }
+        if (!this.expectKeyword("VALUES")) {
+            return null;
+        }
+        node.rows = [];
+        let more = true;
+        while (more) {
+            let values = this.valueList();
+            if (values == null) {
+                return null;
+            }
+            __runtime_array_push(node.rows, values);
+            more = this.acceptOp(",");
+        }
+        return this.finish(node);
+    }
+
+    // The select list: `*`, `COUNT(*) [AS name]`, or `expr [AS name], ...`.
+    selectList(node) {
+        node.star = false;
+        node.count = false;
+        node.items = [];
+        if (this.acceptOp("*")) {
+            node.star = true;
+            return null;
+        }
+        let first = this.peek();
+        if (this.isKeyword("COUNT") && this.tokens[this.pos + 1].kind == "op" && this.tokens[this.pos + 1].text == "(") {
+            this.advance();
+            this.advance();
+            if (!this.expectOp("*") || !this.expectOp(")")) {
+                return null;
+            }
+            node.count = true;
+            node.countName = _MemSql_SourceText(this.sql, first.start, this.previous().stop);
+            if (this.acceptKeyword("AS")) {
+                let alias = this.name("column");
+                if (alias == null) {
+                    return null;
+                }
+                node.countName = alias[1];
+            }
+            if (this.isOp(",")) {
+                return this.fail(this.peek(), "COUNT(*) is only allowed as the whole SELECT list");
+            }
+            return null;
+        }
+        let more = true;
+        while (more) {
+            let expr = this.expression();
+            if (this.err != null) {
+                return null;
+            }
+            let item = new _MemSqlNode("item", expr.start);
+            item.expr = expr;
+            if (expr.kind == "column") {
+                item.text = expr.text;
+            } else {
+                item.text = _MemSql_SourceText(this.sql, expr.start, expr.stop);
+            }
+            if (this.acceptKeyword("AS")) {
+                let alias = this.name("column");
+                if (alias == null) {
+                    return null;
+                }
+                item.text = alias[1];
+            }
+            item.name = _MemSql_Lower(item.text);
+            __runtime_array_push(node.items, item);
+            more = this.acceptOp(",");
+        }
+        return null;
+    }
+
+    select(token) {
+        let node = new _MemSqlNode("select", token.start);
+        this.selectList(node);
+        if (this.err != null) {
+            return null;
+        }
+        node.table = null;
+        if (this.acceptKeyword("FROM")) {
+            let table = this.name("table");
+            if (table == null) {
+                return null;
+            }
+            node.table = table[0];
+            node.text = table[1];
+        } else if (node.star || node.count) {
+            return this.expected("FROM");
+        }
+        node.where = this.whereClause();
+        if (this.err != null) {
+            return null;
+        }
+        node.order = [];
+        if (this.acceptKeyword("ORDER")) {
+            if (!this.expectKeyword("BY")) {
+                return null;
+            }
+            let more = true;
+            while (more) {
+                let key = new _MemSqlNode("order", this.peek().start);
+                key.expr = this.expression();
+                if (this.err != null) {
+                    return null;
+                }
+                key.descending = false;
+                if (this.acceptKeyword("DESC")) {
+                    key.descending = true;
+                } else {
+                    this.acceptKeyword("ASC");
+                }
+                __runtime_array_push(node.order, key);
+                more = this.acceptOp(",");
+            }
+        }
+        node.limit = null;
+        node.offset = null;
+        if (this.acceptKeyword("LIMIT")) {
+            node.limit = this.expression();
+            if (this.err != null) {
+                return null;
+            }
+            if (this.acceptKeyword("OFFSET")) {
+                node.offset = this.expression();
+                if (this.err != null) {
+                    return null;
+                }
+            }
+        }
+        return this.finish(node);
+    }
+
+    whereClause() {
+        if (this.acceptKeyword("WHERE")) {
+            return this.expression();
+        }
+        return null;
+    }
+
+    update(token) {
+        let node = new _MemSqlNode("update", token.start);
+        let table = this.name("table");
+        if (table == null || !this.expectKeyword("SET")) {
+            return null;
+        }
+        node.table = table[0];
+        node.text = table[1];
+        node.sets = [];
+        let more = true;
+        while (more) {
+            let column = this.name("column");
+            if (column == null || !this.expectOp("=")) {
+                return null;
+            }
+            let value = this.expression();
+            if (this.err != null) {
+                return null;
+            }
+            __runtime_array_push(node.sets, [column[0], column[1], value]);
+            more = this.acceptOp(",");
+        }
+        node.where = this.whereClause();
+        if (this.err != null) {
+            return null;
+        }
+        return this.finish(node);
+    }
+
+    deleteStatement(token) {
+        if (!this.expectKeyword("FROM")) {
+            return null;
+        }
+        let node = new _MemSqlNode("delete", token.start);
+        let table = this.name("table");
+        if (table == null) {
+            return null;
+        }
+        node.table = table[0];
+        node.text = table[1];
+        node.where = this.whereClause();
+        if (this.err != null) {
+            return null;
+        }
+        return this.finish(node);
+    }
+}
+
+// Source text [start, stop) of `sql`, used to name computed columns.
+function _MemSql_SourceText(sql, start, stop) {
+    let bytes = __alloc_bytes(__string_length(sql) + 1);
+    __string_to_bytes(sql, bytes, 0);
+    let text = __bytes_to_string(bytes, start, stop - start);
+    __free_bytes(bytes);
+    return text;
+}
+
+// Parses one statement. Returns [node, error].
+function _MemSql_Parse(sql) {
+    let tokens = _MemSql_Tokenize(sql);
+    if (tokens[1] != null) {
+        return [null, tokens[1]];
+    }
+    let parser = new _MemSqlParser(sql, tokens[0]);
+    let node = parser.statement();
+    if (parser.err != null) {
+        return [null, parser.err];
+    }
+    return [node, null];
+}

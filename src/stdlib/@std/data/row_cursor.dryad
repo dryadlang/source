@@ -1,0 +1,67 @@
+// @std/data/row_cursor.dryad
+// ArrayRowCursor: an IRowCursor over rows already in memory. Providers that
+// receive a whole result at once can return one instead of writing their own
+// cursor.
+
+import { IRowCursor } from "@std/data/contracts";
+import { Text_ToLowerAscii } from "@std/text";
+
+class ArrayRowCursor implements IRowCursor {
+    // `columns`: array of names. `rows`: array of arrays, one value per column.
+    constructor(columns, rows) {
+        this._columns = columns;
+        this._rows = rows;
+        this._index = 0 - 1;
+        this._positions = __runtime_create_object();
+        let i = 0;
+        while (i < __runtime_array_length(columns)) {
+            let key = Text_ToLowerAscii(columns[i])[0];
+            if (__runtime_object_get(this._positions, key) == null) {
+                __runtime_object_set(this._positions, key, i);
+            }
+            i = i + 1;
+        }
+    }
+
+    columns: array {
+        get {
+            return this._columns;
+        }
+    }
+
+    next() {
+        if (this._rows == null) {
+            return false;
+        }
+        if (this._index + 1 >= __runtime_array_length(this._rows)) {
+            this._index = __runtime_array_length(this._rows);
+            return false;
+        }
+        this._index = this._index + 1;
+        return true;
+    }
+
+    // By zero-based index, or by name (case-insensitive; the first column
+    // wins when two share a name).
+    get(column) {
+        if (this._rows == null || this._index < 0 || this._index >= __runtime_array_length(this._rows)) {
+            return null;
+        }
+        let kind = __runtime_value_kind(column);
+        let position = null;
+        if (kind == "integer") {
+            position = column;
+        } else if (kind == "string") {
+            position = __runtime_object_get(this._positions, Text_ToLowerAscii(column)[0]);
+        }
+        if (position == null || position < 0 || position >= __runtime_array_length(this._columns)) {
+            return null;
+        }
+        return this._rows[this._index][position];
+    }
+
+    dispose() {
+        this._rows = null;
+        return null;
+    }
+}

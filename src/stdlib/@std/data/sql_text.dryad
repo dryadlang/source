@@ -1,0 +1,150 @@
+// @std/data/sql_text.dryad
+// SQL text helpers for providers whose wire protocol sends statements as
+// text (MySQL's text protocol, PostgreSQL's simple query...). They write
+// values as SQL literals with standard quoting. A provider with real
+// server-side parameters should send the parameters instead.
+
+import { ArgumentException, ArgumentNullException } from "@std/core/exceptions";
+import { Text_FormatFloat } from "@std/text";
+
+// 'text' with every ' doubled.
+function Sql_QuoteString(text) {
+    if (text == null) {
+        return ArgumentNullException("text");
+    }
+    if (__runtime_value_kind(text) != "string") {
+        return ArgumentException("text must be a string");
+    }
+    let n = __string_length(text);
+    let bytes = __alloc_bytes(n + 1);
+    __string_to_bytes(text, bytes, 0);
+    let out = "'";
+    let start = 0;
+    let i = 0;
+    while (i < n) {
+        if (__buffer_get(bytes, i) == 39) {
+            out = out + __bytes_to_string(bytes, start, i + 1 - start) + "'";
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    out = out + __bytes_to_string(bytes, start, n - start) + "'";
+    __free_bytes(bytes);
+    return out;
+}
+
+// Float as decimal text: 15 decimals, trailing zeros removed (keeps ".0").
+function _Sql_FloatText(value) {
+    let formatted = Text_FormatFloat(value, 15);
+    if (formatted[1] != null) {
+        return formatted;
+    }
+    let text = formatted[0];
+    let n = __string_length(text);
+    let bytes = __alloc_bytes(n + 1);
+    __string_to_bytes(text, bytes, 0);
+    let end = n;
+    while (end > 0 && __buffer_get(bytes, end - 1) == 48) {
+        end = end - 1;
+    }
+    if (end > 0 && __buffer_get(bytes, end - 1) == 46) {
+        end = end + 1;
+    }
+    let trimmed = __bytes_to_string(bytes, 0, end);
+    __free_bytes(bytes);
+    return [trimmed, null];
+}
+
+// A value as an SQL literal: NULL, 42, 1.5, TRUE/FALSE, 'text'.
+// Returns [text, error]; other kinds are an error.
+function Sql_Literal(value) {
+    let kind = __runtime_value_kind(value);
+    if (kind == "null") {
+        return ["NULL", null];
+    }
+    if (kind == "integer") {
+        return [__int_to_string(value), null];
+    }
+    if (kind == "float") {
+        return _Sql_FloatText(value);
+    }
+    if (kind == "boolean") {
+        if (value) {
+            return ["TRUE", null];
+        }
+        return ["FALSE", null];
+    }
+    if (kind == "string") {
+        return [Sql_QuoteString(value), null];
+    }
+    return ["", ArgumentException("Cannot write a " + kind + " as an SQL literal")];
+}
+
+// Replaces each `?` placeholder of `sql` with the matching literal of
+// `params` (an array, or null for none). Placeholders inside '...' and "..."
+// and after `--` are left alone. Returns [text, error]; the counts must match.
+function Sql_Bind(sql, params) {
+    if (sql == null) {
+        return ["", ArgumentNullException("sql")];
+    }
+    if (__runtime_value_kind(sql) != "string") {
+        return ["", ArgumentException("sql must be a string")];
+    }
+    if (params == null) {
+        params = [];
+    }
+    if (__runtime_value_kind(params) != "array") {
+        return ["", ArgumentException("params must be an array")];
+    }
+    let n = __string_length(sql);
+    let bytes = __alloc_bytes(n + 1);
+    __string_to_bytes(sql, bytes, 0);
+    let out = "";
+    let start = 0;
+    let used = 0;
+    let quote = 0;
+    let comment = false;
+    let err = null;
+    let i = 0;
+    while (i < n && err == null) {
+        let c = __buffer_get(bytes, i);
+        if (comment) {
+            if (c == 10) {
+                comment = false;
+            }
+        } else if (quote != 0) {
+            if (c == quote) {
+                quote = 0;
+            }
+        } else if (c == 39 || c == 34) {
+            quote = c;
+        } else if (c == 45 && i + 1 < n && __buffer_get(bytes, i + 1) == 45) {
+            comment = true;
+        } else if (c == 63) {
+            if (used >= __runtime_array_length(params)) {
+                err = ArgumentException("sql has more placeholders than params (" + __int_to_string(__runtime_array_length(params)) + ")");
+            } else {
+                let literal = Sql_Literal(params[used]);
+                if (literal[1] != null) {
+                    err = ArgumentException("Parameter " + __int_to_string(used + 1) + ": " + literal[1]);
+                } else {
+                    out = out + __bytes_to_string(bytes, start, i - start) + literal[0];
+                    start = i + 1;
+                    used = used + 1;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    if (err == null) {
+        out = out + __bytes_to_string(bytes, start, n - start);
+        if (used != __runtime_array_length(params)) {
+            err = ArgumentException("sql has " + __int_to_string(used) + " placeholders but " + __int_to_string(__runtime_array_length(params)) + " params were given");
+        }
+    }
+    __free_bytes(bytes);
+    if (err != null) {
+        return ["", err];
+    }
+    return [out, null];
+}

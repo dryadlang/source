@@ -1,7 +1,8 @@
 // @std/collections/queue.dryad
 // FIFO queue backed by a circular buffer
 
-import { IEnumerable } from "@std/core/enumerable";
+import { ArrayIterator, IIterable } from "@std/core/iterable";
+import { ICountable } from "@std/collections/contracts";
 
 function _Queue_allocateSlots(items, capacity) {
     let i = 0;
@@ -34,7 +35,7 @@ function _Queue_grow(queue) {
     return null;
 }
 
-class Queue implements IEnumerable {
+class Queue implements ICountable, IIterable {
     constructor(capacity = 16) {
         if (capacity < 1) {
             capacity = 16;
@@ -110,5 +111,16 @@ class Queue implements IEnumerable {
             i = i + 1;
         }
         return null;
+    }
+
+    // An IIterator over the values in FIFO order (a snapshot).
+    iterator() {
+        let values = [];
+        let i = 0;
+        while (i < this._count) {
+            __runtime_array_push(values, this._items[(this._head + i) % this._capacity]);
+            i = i + 1;
+        }
+        return new ArrayIterator(values);
     }
 }

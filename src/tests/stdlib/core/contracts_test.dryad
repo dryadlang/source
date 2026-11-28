@@ -1,0 +1,224 @@
+// @auto-test
+// Core and collection contracts: instanceof over the stdlib types, the
+// iterator protocol, IEquivalent/IOrdered through Core_Equals/Core_Compare,
+// List.sort, and the deprecated names that must keep working.
+
+import {
+    IResource, IDisposable, IEnumerable, IIterable, IIterator, ArrayIterator,
+    IEquivalent, IOrdered, IJsonValue, Core_Equals, Core_Compare
+} from "@std/core";
+import { List, Map, Set, Queue, ICountable, ISequence, IKeyed } from "@std/collections";
+import { MemoryStream_New } from "@std/io";
+
+function show(value) {
+    let kind = __runtime_value_kind(value);
+    if (kind == "string") {
+        return "\"" + value + "\"";
+    }
+    if (kind == "integer") {
+        return __int_to_string(value);
+    }
+    if (kind == "boolean") {
+        if (value) {
+            return "true";
+        }
+        return "false";
+    }
+    if (kind == "null") {
+        return "null";
+    }
+    return "<" + kind + ">";
+}
+
+function all(checks) {
+    let i = 0;
+    while (i < __runtime_array_length(checks)) {
+        let check = checks[i];
+        if (__runtime_value_kind(check[1]) != __runtime_value_kind(check[2]) || check[1] != check[2]) {
+            return check[0] + ": expected " + show(check[2]) + ", got " + show(check[1]);
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+class Money implements IEquivalent, IOrdered, IJsonValue {
+    constructor(cents) {
+        this.cents = cents;
+    }
+
+    equals(other) {
+        return other instanceof Money && other.cents == this.cents;
+    }
+
+    compareTo(other) {
+        return this.cents - other.cents;
+    }
+
+    toJson() {
+        return this.cents;
+    }
+}
+
+class Handle implements IDisposable {
+    constructor() {
+        this.closed = false;
+    }
+
+    dispose() {
+        this.closed = true;
+        return null;
+    }
+}
+
+// The values of an IIterator, joined with ",".
+function drain(iterator) {
+    let out = "";
+    while (iterator.hasNext()) {
+        let value = iterator.next();
+        if (out != "") {
+            out = out + ",";
+        }
+        if (__runtime_value_kind(value) == "array") {
+            out = out + show(value[0]) + "=" + show(value[1]);
+        } else {
+            out = out + show(value);
+        }
+    }
+    return out;
+}
+
+function test_stdlib_types_implement_the_contracts() {
+    let list = new List();
+    let map = new Map();
+    return all([
+        ["List is an ISequence", list instanceof ISequence, true],
+        ["List is ICountable", list instanceof ICountable, true],
+        ["List is IIterable", list instanceof IIterable, true],
+        ["List is still IEnumerable", list instanceof IEnumerable, true],
+        ["Map is IKeyed", map instanceof IKeyed, true],
+        ["Map is not an ISequence", map instanceof ISequence, false],
+        ["Set is IIterable", new Set() instanceof IIterable, true],
+        ["Queue is ICountable", new Queue() instanceof ICountable, true],
+        ["streams are resources", MemoryStream_New(16) instanceof IResource, true],
+        ["IDisposable is IResource", new Handle() instanceof IResource, true],
+        ["plain values implement nothing", [1, 2] instanceof IIterable, false]
+    ]);
+}
+
+function test_count_is_uniform() {
+    let map = new Map();
+    map.put("a", 1);
+    map.put("b", 2);
+    let unique = new Set();
+    unique.add(1);
+    let queue = new Queue();
+    queue.enqueue(1);
+    queue.enqueue(2);
+    queue.enqueue(3);
+    return all([
+        ["Map.count", map.count, 2],
+        ["Map.size kept", map.size, 2],
+        ["Set.count", unique.count, 1],
+        ["Queue.count", queue.count, 3]
+    ]);
+}
+
+function test_iterators() {
+    let list = new List();
+    list.add(1);
+    list.add(2);
+    list.add(3);
+    let map = new Map();
+    map.put("x", 1);
+    map.put("y", 2);
+    let unique = new Set();
+    unique.add("a");
+    unique.add("b");
+    let queue = new Queue(2);
+    queue.enqueue(1);
+    queue.enqueue(2);
+    queue.dequeue();
+    queue.enqueue(3);
+    queue.enqueue(4);
+    let empty = new ArrayIterator([]);
+    let snapshot = list.iterator();
+    list.add(4);
+    return all([
+        ["list", drain(list.iterator()), "1,2,3,4"],
+        ["snapshot ignores later adds", drain(snapshot), "1,2,3"],
+        ["map yields [key, value]", drain(map.iterator()), "\"x\"=1,\"y\"=2"],
+        ["set", drain(unique.iterator()), "\"a\",\"b\""],
+        ["queue in FIFO order after wrap and growth", drain(queue.iterator()), "2,3,4"],
+        ["exhausted next is null", empty.next(), null],
+        ["ArrayIterator is an IIterator", empty instanceof IIterator, true]
+    ]);
+}
+
+function test_equivalent_values_in_collections() {
+    let list = new List();
+    list.add(new Money(5));
+    let map = new Map();
+    map.put(new Money(7), "seven");
+    map.put(new Money(7), "SEVEN");
+    let unique = new Set();
+    unique.add(new Money(1));
+    unique.add(new Money(1));
+    return all([
+        ["Core_Equals uses equals()", Core_Equals(new Money(3), new Money(3)), true],
+        ["Core_Equals on plain values", Core_Equals(1, 1), true],
+        ["different values", Core_Equals(new Money(3), new Money(4)), false],
+        ["List.contains", list.contains(new Money(5)), true],
+        ["List.indexOf", list.indexOf(new Money(5)), 0],
+        ["Map key lookup", map.get(new Money(7)), "SEVEN"],
+        ["Map keeps one entry per equal key", map.count, 1],
+        ["Map.delete", map.delete(new Money(7)), true],
+        ["Set deduplicates", unique.count, 1]
+    ]);
+}
+
+function test_compare_and_sort() {
+    let numbers = new List();
+    numbers.add(3);
+    numbers.add(1.5);
+    numbers.add(2);
+    let sortErr = numbers.sort();
+    let words = new List();
+    words.add("b");
+    words.add("ab");
+    words.add("a");
+    words.sort();
+    let money = new List();
+    money.add(new Money(30));
+    money.add(new Money(10));
+    money.add(new Money(20));
+    money.sort();
+    let mixed = new List();
+    mixed.add(1);
+    mixed.add("a");
+    let mixedErr = mixed.sort();
+    return all([
+        ["numbers", Core_Compare(2, 1.5)[0], 1],
+        ["strings by bytes", Core_Compare("ab", "b")[0], 0 - 1],
+        ["booleans", Core_Compare(false, true)[0], 0 - 1],
+        ["IOrdered", Core_Compare(new Money(1), new Money(1))[0], 0],
+        ["incomparable", Core_Compare(1, "a")[1], "Cannot compare integer with string"],
+        ["sort ok", sortErr, null],
+        ["numbers sorted", numbers.get(0), 1.5],
+        ["numbers sorted last", numbers.get(2), 3],
+        ["words sorted", words.get(0) + words.get(1) + words.get(2), "aabb"],
+        ["IOrdered sorted", money.get(0).cents, 10],
+        ["mixed sort fails", mixedErr, "Cannot compare string with integer"],
+        ["mixed list unchanged", mixed.get(0), 1]
+    ]);
+}
+
+function test_deprecated_names_still_work() {
+    let handle = new Handle();
+    handle.dispose();
+    return all([
+        ["IDisposable instances are IResource", new Handle() instanceof IDisposable, true],
+        ["implementing IDisposable", handle.closed, true],
+        ["IJsonValue instance", new Money(1) instanceof IJsonValue, true]
+    ]);
+}

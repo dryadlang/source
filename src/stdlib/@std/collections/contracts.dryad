@@ -1,0 +1,32 @@
+// @std/collections/contracts.dryad
+// Collection contracts. The stdlib collections implement them, and any
+// package can implement them for its own collections (a database result set,
+// a remote cache, ...) so code written against the contract works with both.
+
+import { IIterable } from "@std/core/iterable";
+
+// Anything that knows how many values it holds.
+interface ICountable {
+    readonly count: number;
+}
+
+// Values in positions 0 .. count - 1.
+interface ISequence extends ICountable, IIterable {
+    // The value at `index`, or an error string when out of range.
+    get(index);
+    // Replaces the value at `index`; null or an error string.
+    set(index, value);
+}
+
+// Values stored under keys.
+interface IKeyed extends ICountable, IIterable {
+    // The value for `key`, or null.
+    get(key);
+    // Stores `value` under `key`; null.
+    put(key, value);
+    has(key);
+    // true when the key was present.
+    delete(key);
+    keys();
+    values();
+}

@@ -13,9 +13,9 @@ import {
     InvalidOperationException,
     SocketException
 } from "@std/core/exceptions";
-import { IDisposable } from "@std/core/disposable";
+import { IResource } from "@std/core/resource";
 
-class UdpClient implements IDisposable {
+class UdpClient implements IResource {
     constructor() {
         this._socket = new Socket(SocketDomain_IPv4, SocketType_Datagram);
         this._lastError = null;

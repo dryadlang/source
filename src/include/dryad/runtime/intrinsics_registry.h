@@ -44,6 +44,12 @@ public:
     void set_network_allowed(bool allowed) { network_allowed_ = allowed; }
     bool network_allowed() const { return network_allowed_; }
     void require_network_access() const;
+
+    // The running script's path and the command-line arguments after it,
+    // read by @std/process.
+    void set_script_arguments(const std::string& script_path, const std::vector<std::string>& arguments);
+    std::string script_path() const;
+    std::vector<std::string> script_arguments() const;
     
 private:
     IntrinsicsRegistry() = default;
@@ -56,6 +62,8 @@ private:
     std::unordered_map<std::string, uint16_t> name_to_id_;
     uint16_t next_id_ = 0;
     std::atomic<bool> network_allowed_{false};
+    std::string script_path_;
+    std::vector<std::string> script_arguments_;
 };
 
 } // namespace dryad

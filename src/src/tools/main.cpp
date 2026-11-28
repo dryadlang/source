@@ -32,7 +32,8 @@ namespace {
 void print_help() {
     std::cout << "Dryad Programming Language v2.0.0\n\n";
     std::cout << "Usage:\n";
-    std::cout << "  dryad [--allow-net] [--vm] <script.dryad>     Run a Dryad script\n";
+    std::cout << "  dryad [--allow-net] [--vm] <script.dryad> [args...]\n";
+    std::cout << "                                                Run a Dryad script; args go to @std/process\n";
     std::cout << "  dryad compile <file> [-o out] [--lib] [--aot] [--link] [--executable] [--entry fn] [--link-lib dyl] [--no-profile]\n";
     std::cout << "  dryad link <lib.dyl> [-o out.ll] [--shared]   Emit LLVM IR (or .so) from a .dyl library\n";
     std::cout << "  dryad analyze <file> [--no-profile]           AOT fast/slow path report\n";
@@ -427,6 +428,8 @@ int main(int argc, char** argv) {
     bool allow_net = network_allowed_from_env();
     bool use_vm = false;
     std::string script_path;
+    // Everything after the script path belongs to the script (@std/process).
+    std::vector<std::string> script_arguments;
 
     for (int i = 1; i < argc; ++i) {
         const std::string token = argv[i];
@@ -443,6 +446,9 @@ int main(int argc, char** argv) {
             return 1;
         }
         script_path = token;
+        for (int j = i + 1; j < argc; ++j) {
+            script_arguments.emplace_back(argv[j]);
+        }
         break;
     }
 
@@ -456,6 +462,7 @@ int main(int argc, char** argv) {
         dryad::Interpreter interpreter;
         interpreter.set_stdlib_root(stdlib_root());
         interpreter.set_network_allowed(allow_net);
+        interpreter.set_script_arguments(script_path, script_arguments);
         if (use_vm) {
             interpreter.set_default_execution_mode(dryad::ExecutionMode::Bytecode);
         }

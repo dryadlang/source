@@ -1,0 +1,142 @@
+// @auto-test
+// @std/process: arguments, environment, working directory, id and exit
+// validation. Imports come from the package barrel. Process_Exit itself (and
+// arguments passed on a real command line) are covered in
+// tests/unit/process_test.cpp, which can run a child process.
+
+import {
+    Process_Arguments, Process_ScriptPath,
+    Process_GetEnv, Process_HasEnv, Process_SetEnv, Process_UnsetEnv, Process_Environment,
+    Process_CurrentDirectory, Process_ChangeDirectory, Process_Id, Process_Exit
+} from "@std/process";
+
+function show(value) {
+    let kind = __runtime_value_kind(value);
+    if (kind == "string") {
+        return "\"" + value + "\"";
+    }
+    if (kind == "integer") {
+        return __int_to_string(value);
+    }
+    if (kind == "boolean") {
+        if (value) {
+            return "true";
+        }
+        return "false";
+    }
+    if (kind == "null") {
+        return "null";
+    }
+    return "<" + kind + ">";
+}
+
+function all(checks) {
+    let i = 0;
+    while (i < __runtime_array_length(checks)) {
+        let check = checks[i];
+        if (__runtime_value_kind(check[1]) != __runtime_value_kind(check[2]) || check[1] != check[2]) {
+            return check[0] + ": expected " + show(check[2]) + ", got " + show(check[1]);
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+function nul() {
+    let h = __alloc_bytes(1);
+    __buffer_set(h, 0, 0);
+    let text = __bytes_to_string(h, 0, 1);
+    __free_bytes(h);
+    return text;
+}
+
+let _name = "DRYAD_PROCESS_TEST_VARIABLE";
+
+function test_set_get_unset() {
+    Process_UnsetEnv(_name);
+    let before = Process_GetEnv(_name);
+    let hadBefore = Process_HasEnv(_name);
+    let stored = Process_SetEnv(_name, "a=b c");
+    let after = Process_GetEnv(_name);
+    let empty = Process_SetEnv(_name, "");
+    let emptyValue = Process_GetEnv(_name);
+    let emptyIsSet = Process_HasEnv(_name);
+    let unset = Process_UnsetEnv(_name);
+    let gone = Process_GetEnv(_name);
+    let unsetAgain = Process_UnsetEnv(_name);
+    return all([
+        ["unset reads as null", before[0], null],
+        ["no error", before[1], null],
+        ["not set before", hadBefore[0], false],
+        ["set", stored, null],
+        ["value with = and space", after[0], "a=b c"],
+        ["set to empty", empty, null],
+        ["empty value is not null", emptyValue[0], ""],
+        ["empty value is set", emptyIsSet[0], true],
+        ["unset", unset, null],
+        ["gone", gone[0], null],
+        ["unsetting twice is fine", unsetAgain, null]
+    ]);
+}
+
+function test_environment_object() {
+    Process_SetEnv(_name, "x=1");
+    let env = Process_Environment();
+    let value = __runtime_object_get(env, _name);
+    Process_UnsetEnv(_name);
+    let without = __runtime_object_get(Process_Environment(), _name);
+    return all([
+        ["is an object", __runtime_value_kind(env), "object"],
+        ["value split at the first =", value, "x=1"],
+        ["removed variables disappear", without, null]
+    ]);
+}
+
+function test_name_and_value_validation() {
+    let nameErr = "Environment variable name must not contain '=' or NUL";
+    return all([
+        ["number name", Process_GetEnv(5)[1], "Environment variable name must be a string"],
+        ["empty name", Process_HasEnv("")[1], "Environment variable name must not be empty"],
+        ["= in name", Process_SetEnv("A=B", "x"), nameErr],
+        ["NUL in name", Process_UnsetEnv("A" + nul()), nameErr],
+        ["non-string value", Process_SetEnv(_name, 3), "Environment variable value must be a string"],
+        ["NUL in value", Process_SetEnv(_name, "a" + nul()), "Environment variable value must not contain NUL"],
+        ["rejected value not set", Process_HasEnv(_name)[0], false]
+    ]);
+}
+
+function test_working_directory() {
+    let start = Process_CurrentDirectory();
+    let moved = Process_ChangeDirectory("/");
+    let atRoot = Process_CurrentDirectory();
+    let back = Process_ChangeDirectory(start[0]);
+    let restored = Process_CurrentDirectory();
+    return all([
+        ["no error", start[1], null],
+        ["absolute", __string_starts_with(start[0], "/"), true],
+        ["change", moved, null],
+        ["now at /", atRoot[0], "/"],
+        ["change back", back, null],
+        ["restored", restored[0], start[0]],
+        ["missing directory", Process_ChangeDirectory("/no/such/dryad/dir"), "Cannot change to directory: /no/such/dryad/dir"],
+        ["bad path", Process_ChangeDirectory(""), "Path must be a non-empty string"],
+        ["still restored", Process_CurrentDirectory()[0], start[0]]
+    ]);
+}
+
+function test_id_arguments_and_exit_validation() {
+    let args = Process_Arguments();
+    let mutated = Process_Arguments();
+    __runtime_array_push(mutated, "extra");
+    let exitErr = "Exit code must be an integer from 0 to 255";
+    return all([
+        ["id is positive", Process_Id() > 0, true],
+        ["id is stable", Process_Id(), Process_Id()],
+        ["arguments are an array", __runtime_value_kind(args), "array"],
+        ["each call is a fresh array", __runtime_array_length(Process_Arguments()), __runtime_array_length(args)],
+        ["script path is a string", __runtime_value_kind(Process_ScriptPath()), "string"],
+        ["exit code too big", Process_Exit(256), exitErr],
+        ["negative exit code", Process_Exit(0 - 1), exitErr],
+        ["non-integer exit code", Process_Exit("1"), exitErr]
+    ]);
+}

@@ -52,6 +52,8 @@ public:
     void set_stdlib_root(const std::string& path);
     void set_library_paths(const std::vector<std::string>& paths);
     void set_network_allowed(bool allowed);
+    // What @std/process reports as the script path and its arguments.
+    void set_script_arguments(const std::string& script_path, const std::vector<std::string>& arguments);
     
     std::shared_ptr<Environment> runtime_env() { return runtime_; }
     std::shared_ptr<Environment> global_env() { return global_; }

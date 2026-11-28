@@ -40,6 +40,7 @@ std::unordered_map<std::string, TokenType> Lexer::keywords_ = {
     {"false", TokenType::KeywordFalse},
     {"null", TokenType::KeywordNull},
     {"internal", TokenType::KeywordInternal},
+    {"instanceof", TokenType::KeywordInstanceof},
     {"extern", TokenType::KeywordExtern}
 };
 

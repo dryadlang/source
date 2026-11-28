@@ -345,12 +345,14 @@ public:
     std::string name;
     std::vector<std::unique_ptr<MethodDeclaration>> methods;
     std::vector<std::unique_ptr<PropertyDeclaration>> properties;
-    
+    std::vector<std::string> extends;  // base interfaces (`interface IB extends IA, IC`)
+
     InterfaceDeclaration(std::string name, std::vector<std::unique_ptr<MethodDeclaration>> methods,
                          std::vector<std::unique_ptr<PropertyDeclaration>> properties,
-                         SourceLocation location = SourceLocation())
+                         SourceLocation location = SourceLocation(),
+                         std::vector<std::string> extends = {})
         : Statement(ASTNodeType::InterfaceDeclaration, location), name(std::move(name)), methods(std::move(methods)),
-          properties(std::move(properties)) {}
+          properties(std::move(properties)), extends(std::move(extends)) {}
 };
 
 class NewExpression : public Expression {

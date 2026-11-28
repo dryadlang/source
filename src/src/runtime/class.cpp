@@ -122,6 +122,23 @@ bool DryadClass::is_readonly_property(const std::string& property_name) const {
     return false;
 }
 
+bool DryadClass::is_subtype_of(const DryadClass* other) const {
+    if (other == nullptr) {
+        return false;
+    }
+    for (const DryadClass* current = this; current != nullptr; current = current->super_class.get()) {
+        if (current == other) {
+            return true;
+        }
+        for (const auto& iface : current->interfaces) {
+            if (iface && iface->is_subtype_of(other)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 bool DryadClass::has_member(const std::string& member_name) const {
     if (methods.count(member_name) != 0 || properties.count(member_name) != 0 ||
         getters.count(member_name) != 0 || setters.count(member_name) != 0) {

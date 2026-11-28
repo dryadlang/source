@@ -26,6 +26,12 @@ public:
     std::unordered_set<std::string> readonly_properties;
     std::unordered_set<std::string> abstract_methods;
     std::unordered_set<std::string> abstract_properties;
+    // For each abstract method (from interfaces and abstract classes): the
+    // parameter count it is declared with and the type that declares it, so
+    // implementations can be checked.
+    std::unordered_map<std::string, std::pair<size_t, std::string>> abstract_method_arity;
+    // Interfaces this class implements, or an interface's base interfaces.
+    std::vector<std::shared_ptr<DryadClass>> interfaces;
     std::shared_ptr<Function> constructor;
     std::vector<std::unique_ptr<class FunctionDeclaration>> owned_declarations;
     bool is_abstract;
@@ -39,6 +45,9 @@ public:
     std::shared_ptr<Function> find_setter(const std::string& property_name);
     bool is_readonly_property(const std::string& property_name) const;
     bool has_member(const std::string& member_name) const;
+    // True when this class is `other`, inherits from it, or implements it
+    // (directly, through a superclass, or through interface inheritance).
+    bool is_subtype_of(const DryadClass* other) const;
     std::string find_property_type(const std::string& property_name) const;
     void run_constructor(const std::shared_ptr<ClassInstance>& instance,
                          const std::vector<Value>& args,

@@ -99,6 +99,7 @@ enum class TokenType : std::uint8_t {
     KeywordFalse,
     KeywordNull,
     KeywordInternal,
+    KeywordInstanceof,
     KeywordExtern,   // extern for intrinsic functions
     
     Error

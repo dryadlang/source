@@ -4,6 +4,7 @@
 #include "dryad/runtime/function.h"
 #include "dryad/runtime/class.h"
 #include "dryad/common/utils.h"
+#include <algorithm>
 #include <unordered_set>
 
 namespace dryad {
@@ -67,6 +68,60 @@ void validate_inheritance_chain(const std::string& class_name, const std::shared
             throw DryadException("Inheritance depth limit exceeded for class '" + class_name + "'");
         }
         current = current->super_class;
+    }
+}
+
+// The interface named `name` in the current environment, or an error naming
+// `context` (the declaring class or interface).
+std::shared_ptr<DryadClass> resolve_interface(Interpreter* interpreter, const std::string& name) {
+    Value value = interpreter->current_env()->get(name);
+    if (!value.is_class()) {
+        throw DryadException("Interface is not defined: " + name);
+    }
+    return value.as_class();
+}
+
+// Adds an interface's abstract members (and their arities) to `target`.
+void inherit_contract(DryadClass& target, const DryadClass& iface) {
+    target.abstract_methods.insert(iface.abstract_methods.begin(), iface.abstract_methods.end());
+    target.abstract_properties.insert(iface.abstract_properties.begin(), iface.abstract_properties.end());
+    for (const auto& entry : iface.abstract_method_arity) {
+        target.abstract_method_arity.insert(entry);
+    }
+}
+
+// "a, b, c" (sorted) for an error message.
+std::string sorted_list(const std::unordered_set<std::string>& names) {
+    std::vector<std::string> sorted(names.begin(), names.end());
+    std::sort(sorted.begin(), sorted.end());
+    std::string out;
+    for (const auto& name : sorted) {
+        if (!out.empty()) {
+            out += ", ";
+        }
+        out += name;
+    }
+    return out;
+}
+
+// Every implemented method must accept at least as many arguments as the
+// contract declares (extra parameters, e.g. with defaults, are fine).
+void check_method_arities(const DryadClass& klass) {
+    for (const auto& [name, declared] : klass.abstract_method_arity) {
+        auto it = klass.methods.find(name);
+        if (it == klass.methods.end()) {
+            continue;  // inherited or abstract: checked where it is defined
+        }
+        auto function = std::dynamic_pointer_cast<DryadFunction>(it->second);
+        if (!function || !function->declaration()) {
+            continue;
+        }
+        const size_t accepted = function->declaration()->parameters.size();
+        if (accepted < declared.first) {
+            throw DryadException("Method '" + name + "' of class '" + klass.name + "' takes " +
+                                 std::to_string(accepted) + " parameter(s) but interface '" +
+                                 declared.second + "' declares " + std::to_string(declared.first));
+        }
     }
 }
 
@@ -314,8 +369,19 @@ void StatementExecutor::execute_interface_declaration(InterfaceDeclaration* stmt
         }
     }
 
+    for (const auto& base_name : stmt->extends) {
+        auto base = resolve_interface(interpreter_, base_name);
+        if (!base->is_interface) {
+            throw DryadException("Interface '" + stmt->name + "' can only extend interfaces, not '" +
+                                 base_name + "'");
+        }
+        inherit_contract(*iface, *base);
+        iface->interfaces.push_back(base);
+    }
+
     for (const auto& method_decl : stmt->methods) {
         iface->abstract_methods.insert(method_decl->name);
+        iface->abstract_method_arity[method_decl->name] = {method_decl->parameters.size(), stmt->name};
     }
 
     interpreter_->current_env()->define(stmt->name, Value(iface));
@@ -340,6 +406,7 @@ void StatementExecutor::execute_class_declaration(ClassDeclaration* stmt) {
 
     if (super) {
         klass->abstract_methods = super->abstract_methods;
+        klass->abstract_method_arity = super->abstract_method_arity;
         klass->abstract_properties = super->abstract_properties;
         klass->readonly_properties = super->readonly_properties;
     }
@@ -353,8 +420,8 @@ void StatementExecutor::execute_class_declaration(ClassDeclaration* stmt) {
         if (!iface->is_interface) {
             throw DryadException("'" + iface_name + "' is not an interface");
         }
-        klass->abstract_methods.insert(iface->abstract_methods.begin(), iface->abstract_methods.end());
-        klass->abstract_properties.insert(iface->abstract_properties.begin(), iface->abstract_properties.end());
+        inherit_contract(*klass, *iface);
+        klass->interfaces.push_back(iface);
     }
 
     for (auto& property_decl : stmt->properties) {
@@ -391,6 +458,7 @@ void StatementExecutor::execute_class_declaration(ClassDeclaration* stmt) {
                 throw DryadException("Abstract methods are only allowed in abstract classes");
             }
             klass->abstract_methods.insert(method_decl->name);
+            klass->abstract_method_arity[method_decl->name] = {method_decl->parameters.size(), stmt->name};
             continue;
         }
 
@@ -442,8 +510,12 @@ void StatementExecutor::execute_class_declaration(ClassDeclaration* stmt) {
     }
 
     if (!stmt->is_abstract && (!klass->abstract_methods.empty() || !klass->abstract_properties.empty())) {
-        throw DryadException("Class '" + stmt->name + "' must implement all abstract members");
+        std::unordered_set<std::string> missing = klass->abstract_methods;
+        missing.insert(klass->abstract_properties.begin(), klass->abstract_properties.end());
+        throw DryadException("Class '" + stmt->name + "' must implement all abstract members (missing: " +
+                             sorted_list(missing) + ")");
     }
+    check_method_arities(*klass);
 
     interpreter_->current_env()->define(stmt->name, Value(klass));
 }

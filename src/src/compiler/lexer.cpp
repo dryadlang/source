@@ -263,7 +263,7 @@ Token Lexer::scan_string() {
         if (peek() == '\\') {
             advance();
             if (is_at_end()) {
-                return make_error("Unterminated string");
+                return Token(TokenType::Error, "Unterminated string", start_loc);
             }
             
             char escaped = advance();
@@ -284,7 +284,8 @@ Token Lexer::scan_string() {
     }
     
     if (is_at_end()) {
-        return make_error("Unterminated string");
+        // Point at the opening quote, not at the end of the file.
+        return Token(TokenType::Error, "Unterminated string", start_loc);
     }
     
     advance();

@@ -1,11 +1,30 @@
 #include "dryad/compiler/parser.h"
 #include "dryad/common/utils.h"
 #include <sstream>
+#include <string>
 
 namespace dryad {
 
 Parser::Parser(std::vector<Token> tokens)
-    : tokens_(std::move(tokens)), current_(0), has_error_(false) {}
+    : tokens_(std::move(tokens)), current_(0), has_error_(false) {
+    // Every lookahead assumes the stream ends with EndOfFile. The lexer stops
+    // at its first error token instead, so parse what came before it, report
+    // the lexer's message, and end the stream there.
+    for (size_t i = 0; i < tokens_.size(); ++i) {
+        if (tokens_[i].type == TokenType::Error) {
+            const Token bad = tokens_[i];
+            tokens_.erase(tokens_.begin() + static_cast<std::ptrdiff_t>(i), tokens_.end());
+            tokens_.emplace_back(TokenType::EndOfFile, "", bad.location);
+            error_at(bad.location, bad.lexeme + " at line " + std::to_string(bad.location.line) +
+                                       ", column " + std::to_string(bad.location.column));
+            break;
+        }
+    }
+    if (tokens_.empty() || tokens_.back().type != TokenType::EndOfFile) {
+        const SourceLocation end = tokens_.empty() ? SourceLocation() : tokens_.back().location;
+        tokens_.emplace_back(TokenType::EndOfFile, "", end);
+    }
+}
 
 std::unique_ptr<Program> Parser::parse() {
     std::vector<std::unique_ptr<Statement>> statements;

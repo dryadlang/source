@@ -1,0 +1,211 @@
+// @std/data/memory/driver.dryad
+// The memory provider: the reference implementation of the @std/data
+// contracts. It needs no server, so it suits tests, examples and tools, and
+// it shows what a provider must do (see docs/libraries/data-providers.md).
+//
+//   Data_Open("memory:")        a new private database
+//   Data_Open("memory:shop")    the database named "shop", shared by every
+//                               session that opens it in this process
+
+import {
+    ArgumentException,
+    InvalidOperationException,
+    ObjectDisposedException
+} from "@std/core/exceptions";
+import {
+    IDataDriver,
+    IDataSession,
+    IDataTransaction
+} from "@std/data/contracts";
+import { ArrayRowCursor } from "@std/data/row_cursor";
+import { _MemSql_Parse } from "@std/data/memory/parser";
+import {
+    MemoryDatabase,
+    _MemSql_CheckParams,
+    _MemSql_Execute,
+    _MemSql_Select
+} from "@std/data/memory/engine";
+
+// Named databases, shared by the sessions of this process.
+let _MemoryData_Databases = __runtime_create_object();
+
+// Parsed statements by SQL text. Nodes are never modified after parsing, so
+// they can be reused; the cache is dropped when it grows past the limit.
+let _MemoryData_Cache = __runtime_create_object();
+let _MemoryData_CacheSize = 0;
+let _MemoryData_CacheLimit = 256;
+
+function _MemoryData_Parse(sql) {
+    let cached = __runtime_object_get(_MemoryData_Cache, sql);
+    if (cached != null) {
+        return [cached, null];
+    }
+    let parsed = _MemSql_Parse(sql);
+    if (parsed[1] == null) {
+        if (_MemoryData_CacheSize >= _MemoryData_CacheLimit) {
+            _MemoryData_Cache = __runtime_create_object();
+            _MemoryData_CacheSize = 0;
+        }
+        __runtime_object_set(_MemoryData_Cache, sql, parsed[0]);
+        _MemoryData_CacheSize = _MemoryData_CacheSize + 1;
+    }
+    return parsed;
+}
+
+class MemoryDataDriver implements IDataDriver {
+    name: string {
+        get {
+            return "memory";
+        }
+    }
+
+    open(target) {
+        if (target == null || target == "") {
+            return [new MemoryDataSession(new MemoryDatabase()), null];
+        }
+        if (__runtime_value_kind(target) != "string") {
+            return [null, ArgumentException("target must be a string")];
+        }
+        let db = __runtime_object_get(_MemoryData_Databases, target);
+        if (db == null) {
+            db = new MemoryDatabase();
+            __runtime_object_set(_MemoryData_Databases, target, db);
+        }
+        return [new MemoryDataSession(db), null];
+    }
+}
+
+// Forgets the named database (the next Data_Open("memory:<name>") starts
+// empty). Sessions already open keep working on the old one.
+function MemoryData_Drop(name) {
+    __runtime_object_set(_MemoryData_Databases, name, null);
+    return null;
+}
+
+class MemoryDataSession implements IDataSession {
+    constructor(db) {
+        this._db = db;
+        this._transaction = null;
+    }
+
+    // Parses `sql` and checks `params`. Returns [statement, error].
+    _prepare(sql, params) {
+        if (this._db == null) {
+            return [null, ObjectDisposedException("MemoryDataSession")];
+        }
+        if (__runtime_value_kind(sql) != "string") {
+            return [null, ArgumentException("sql must be a string")];
+        }
+        if (__runtime_value_kind(params) != "array") {
+            return [null, ArgumentException("params must be an array")];
+        }
+        let parsed = _MemoryData_Parse(sql);
+        if (parsed[1] != null) {
+            return parsed;
+        }
+        let err = _MemSql_CheckParams(parsed[0], params);
+        if (err != null) {
+            return [null, err];
+        }
+        return parsed;
+    }
+
+    execute(sql, params = []) {
+        if (params == null) {
+            params = [];
+        }
+        let prepared = this._prepare(sql, params);
+        if (prepared[1] != null) {
+            return [0, prepared[1]];
+        }
+        if (prepared[0].kind == "select") {
+            return [0, InvalidOperationException("execute() does not return rows; use query() for SELECT")];
+        }
+        return _MemSql_Execute(this._db, prepared[0], params);
+    }
+
+    query(sql, params = []) {
+        if (params == null) {
+            params = [];
+        }
+        let prepared = this._prepare(sql, params);
+        if (prepared[1] != null) {
+            return prepared;
+        }
+        if (prepared[0].kind != "select") {
+            return [null, InvalidOperationException("query() needs a SELECT; use execute() for other statements")];
+        }
+        let result = _MemSql_Select(this._db, prepared[0], params);
+        if (result[1] != null) {
+            return result;
+        }
+        return [new ArrayRowCursor(result[0][0], result[0][1]), null];
+    }
+
+    begin() {
+        if (this._db == null) {
+            return [null, ObjectDisposedException("MemoryDataSession")];
+        }
+        if (this._transaction != null) {
+            return [null, InvalidOperationException("A transaction is already active on this session")];
+        }
+        this._transaction = new MemoryDataTransaction(this, this._db.snapshot());
+        return [this._transaction, null];
+    }
+
+    // Called by the transaction when it ends.
+    _ended(transaction) {
+        if (this._transaction == transaction) {
+            this._transaction = null;
+        }
+        return null;
+    }
+
+    dispose() {
+        if (this._transaction != null) {
+            this._transaction.rollback();
+        }
+        this._db = null;
+        return null;
+    }
+}
+
+// Rolling back restores the whole database as it was at begin(): changes
+// other sessions made meanwhile are undone too. The memory provider has no
+// isolation between sessions; use one writer per database.
+class MemoryDataTransaction implements IDataTransaction {
+    constructor(session, snapshot) {
+        this._session = session;
+        this._snapshot = snapshot;
+    }
+
+    commit() {
+        if (this._session == null) {
+            return InvalidOperationException("The transaction has already ended");
+        }
+        let session = this._session;
+        this._session = null;
+        this._snapshot = null;
+        return session._ended(this);
+    }
+
+    rollback() {
+        if (this._session == null) {
+            return InvalidOperationException("The transaction has already ended");
+        }
+        let session = this._session;
+        if (session._db != null) {
+            session._db.restore(this._snapshot);
+        }
+        this._session = null;
+        this._snapshot = null;
+        return session._ended(this);
+    }
+
+    dispose() {
+        if (this._session != null) {
+            this.rollback();
+        }
+        return null;
+    }
+}

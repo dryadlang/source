@@ -1,0 +1,211 @@
+// @std/data/data_access.dryad
+// The shared data layer: the driver registry, plus helpers that work with
+// any IDataSession, whoever provides it.
+
+import { ArgumentException, ArgumentNullException, KeyNotFoundException } from "@std/core/exceptions";
+import { IDataDriver, IDataSession, IRowCursor } from "@std/data/contracts";
+import { MemoryDataDriver } from "@std/data/memory/driver";
+import { Core_Compare } from "@std/core/ordering";
+
+// Registered drivers by name. The memory provider is always there.
+let _Data_Drivers = null;
+
+function _Data_Registry() {
+    if (_Data_Drivers == null) {
+        _Data_Drivers = __runtime_create_object();
+        __runtime_object_set(_Data_Drivers, "memory", new MemoryDataDriver());
+    }
+    return _Data_Drivers;
+}
+
+// Registers `driver` under driver.name, replacing a driver of the same name.
+// Returns null or an error.
+function Data_RegisterDriver(driver) {
+    if (driver == null) {
+        return ArgumentNullException("driver");
+    }
+    if (!(driver instanceof IDataDriver)) {
+        return ArgumentException("driver must implement IDataDriver");
+    }
+    let name = driver.name;
+    if (__runtime_value_kind(name) != "string" || name == "") {
+        return ArgumentException("driver.name must be a non-empty string");
+    }
+    __runtime_object_set(_Data_Registry(), name, driver);
+    return null;
+}
+
+// Names of the registered drivers, sorted.
+function Data_Drivers() {
+    let registry = _Data_Registry();
+    let names = __runtime_object_keys(registry);
+    let result = [];
+    let i = 0;
+    while (i < __runtime_array_length(names)) {
+        // Insertion sort: there are only a few drivers.
+        let name = names[i];
+        __runtime_array_push(result, name);
+        let j = __runtime_array_length(result) - 1;
+        while (j > 0 && Core_Compare(result[j - 1], name)[0] > 0) {
+            result[j] = result[j - 1];
+            j = j - 1;
+        }
+        result[j] = name;
+        i = i + 1;
+    }
+    return result;
+}
+
+// Opens a session from a URL "<driver>:<target>", e.g. "memory:shop" or
+// "mysql://user@host/db" (driver "mysql", target "//user@host/db").
+// Returns [IDataSession, error].
+function Data_Open(url) {
+    if (url == null) {
+        return [null, ArgumentNullException("url")];
+    }
+    if (__runtime_value_kind(url) != "string") {
+        return [null, ArgumentException("url must be a string")];
+    }
+    let n = __string_length(url);
+    let bytes = __alloc_bytes(n + 1);
+    __string_to_bytes(url, bytes, 0);
+    let colon = 0 - 1;
+    let i = 0;
+    while (i < n && colon < 0) {
+        if (__buffer_get(bytes, i) == 58) {
+            colon = i;
+        }
+        i = i + 1;
+    }
+    let name = "";
+    let target = "";
+    if (colon > 0) {
+        name = __bytes_to_string(bytes, 0, colon);
+        target = __bytes_to_string(bytes, colon + 1, n - colon - 1);
+    }
+    __free_bytes(bytes);
+    if (colon <= 0) {
+        return [null, ArgumentException("url must look like <driver>:<target>, got '" + url + "'")];
+    }
+    let driver = __runtime_object_get(_Data_Registry(), name);
+    if (driver == null) {
+        return [null, KeyNotFoundException("No data driver named '" + name + "' (register it with Data_RegisterDriver)")];
+    }
+    let opened = driver.open(target);
+    if (__runtime_value_kind(opened) != "array" || __runtime_array_length(opened) != 2) {
+        return [null, ArgumentException("driver '" + name + "' returned something other than [session, error]")];
+    }
+    if (opened[1] == null && !(opened[0] instanceof IDataSession)) {
+        return [null, ArgumentException("driver '" + name + "' returned a session that does not implement IDataSession")];
+    }
+    return opened;
+}
+
+function _Data_CheckSession(session) {
+    if (session == null) {
+        return ArgumentNullException("session");
+    }
+    if (!(session instanceof IDataSession)) {
+        return ArgumentException("session must implement IDataSession");
+    }
+    return null;
+}
+
+// session.execute(sql, params). Returns [affectedRows, error].
+function Data_Execute(session, sql, params = []) {
+    let err = _Data_CheckSession(session);
+    if (err != null) {
+        return [0, err];
+    }
+    return session.execute(sql, params);
+}
+
+// Reads a cursor to the end into objects keyed by column name, then
+// disposes it. Returns [rows, error].
+function Data_ReadAll(cursor) {
+    if (!(cursor instanceof IRowCursor)) {
+        return [null, ArgumentException("cursor must implement IRowCursor")];
+    }
+    let columns = cursor.columns;
+    let rows = [];
+    let err = null;
+    let more = cursor.next();
+    while (more == true) {
+        let row = __runtime_create_object();
+        let i = 0;
+        while (i < __runtime_array_length(columns)) {
+            __runtime_object_set(row, columns[i], cursor.get(i));
+            i = i + 1;
+        }
+        __runtime_array_push(rows, row);
+        more = cursor.next();
+    }
+    if (more != false) {
+        err = more;
+    }
+    cursor.dispose();
+    if (err != null) {
+        return [null, err];
+    }
+    return [rows, null];
+}
+
+// Runs a query and returns every row as an object keyed by column name.
+// Returns [rows, error].
+function Data_Query(session, sql, params = []) {
+    let err = _Data_CheckSession(session);
+    if (err != null) {
+        return [null, err];
+    }
+    let result = session.query(sql, params);
+    if (result[1] != null) {
+        return [null, result[1]];
+    }
+    return Data_ReadAll(result[0]);
+}
+
+// The first column of the first row (null when there are no rows).
+// Returns [value, error].
+function Data_Scalar(session, sql, params = []) {
+    let err = _Data_CheckSession(session);
+    if (err != null) {
+        return [null, err];
+    }
+    let result = session.query(sql, params);
+    if (result[1] != null) {
+        return [null, result[1]];
+    }
+    let cursor = result[0];
+    let more = cursor.next();
+    let value = null;
+    if (more == true) {
+        value = cursor.get(0);
+    } else if (more != false) {
+        err = more;
+    }
+    cursor.dispose();
+    if (err != null) {
+        return [null, err];
+    }
+    return [value, null];
+}
+
+// Runs `work(session)` inside a transaction: commits when it returns null,
+// rolls back and returns its error otherwise (or the commit's error).
+function Data_Transaction(session, work) {
+    let err = _Data_CheckSession(session);
+    if (err != null) {
+        return err;
+    }
+    let started = session.begin();
+    if (started[1] != null) {
+        return started[1];
+    }
+    let transaction = started[0];
+    let failure = work(session);
+    if (failure != null) {
+        transaction.rollback();
+        return failure;
+    }
+    return transaction.commit();
+}

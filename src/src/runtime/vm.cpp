@@ -486,19 +486,7 @@ void VM::dispatch_opcode(Opcode op) {
             bool result = false;
 
             if (op == Opcode::EQ || op == Opcode::NEQ) {
-                if (left.type() == right.type()) {
-                    if (left.is_null()) {
-                        result = true;
-                    } else if (left.is_boolean()) {
-                        result = left.as_boolean() == right.as_boolean();
-                    } else if (left.is_integer()) {
-                        result = left.as_integer() == right.as_integer();
-                    } else if (left.is_float()) {
-                        result = left.as_float() == right.as_float();
-                    } else if (left.is_string()) {
-                        result = left.as_string() == right.as_string();
-                    }
-                }
+                result = left.equals(right);
                 if (op == Opcode::NEQ) {
                     result = !result;
                 }

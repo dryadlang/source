@@ -1,0 +1,495 @@
+// @auto-test
+// @std/data: the shared layer (registry, helpers, SQL text), the contracts,
+// and the memory reference provider.
+
+import {
+    IDataDriver, IDataSession, IRowCursor, IDataTransaction, ArrayRowCursor,
+    Sql_QuoteString, Sql_Literal, Sql_Bind,
+    Data_RegisterDriver, Data_Drivers, Data_Open, Data_Execute, Data_ReadAll,
+    Data_Query, Data_Scalar, Data_Transaction,
+    MemoryDataDriver, MemoryDataSession, MemoryDataTransaction, MemoryData_Drop,
+    MemoryDatabase, DataConformance_Run
+} from "@std/data";
+
+function show(value) {
+    let kind = __runtime_value_kind(value);
+    if (kind == "string") {
+        return "\"" + value + "\"";
+    }
+    if (kind == "integer") {
+        return __int_to_string(value);
+    }
+    if (kind == "boolean") {
+        if (value) {
+            return "true";
+        }
+        return "false";
+    }
+    if (kind == "null") {
+        return "null";
+    }
+    return "<" + kind + ">";
+}
+
+function all(checks) {
+    let i = 0;
+    while (i < __runtime_array_length(checks)) {
+        let check = checks[i];
+        if (__runtime_value_kind(check[1]) != __runtime_value_kind(check[2]) || check[1] != check[2]) {
+            return check[0] + ": expected " + show(check[2]) + ", got " + show(check[1]);
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// A private memory database with a small table.
+function shop() {
+    let session = Data_Open("memory:")[0];
+    session.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL, price REAL, stock INT, active BOOLEAN)", []);
+    session.execute("INSERT INTO items VALUES (1, 'pen', 1.5, 10, TRUE), (2, 'book', 12, 3, TRUE), (3, 'bag', 30.25, null, FALSE)", []);
+    return session;
+}
+
+// One column of a query, joined with ",". NULL shows as "null".
+function column(session, sql, params) {
+    let result = session.query(sql, params);
+    if (result[1] != null) {
+        return "error: " + result[1];
+    }
+    let cursor = result[0];
+    let out = "";
+    while (cursor.next() == true) {
+        if (out != "") {
+            out = out + ",";
+        }
+        let value = cursor.get(0);
+        let kind = __runtime_value_kind(value);
+        if (kind == "string") {
+            out = out + value;
+        } else if (kind == "float") {
+            out = out + __int_to_string(__float_to_int(value * 100.0)) + "c";
+        } else {
+            out = out + show(value);
+        }
+    }
+    cursor.dispose();
+    return out;
+}
+
+function test_memory_provider_conforms() {
+    let failures = DataConformance_Run("memory:");
+    if (__runtime_array_length(failures) != 0) {
+        return failures[0];
+    }
+    return true;
+}
+
+function test_registry() {
+    let opened = Data_Open("memory:registry_test");
+    return all([
+        ["memory is built in", Data_Drivers()[0], "memory"],
+        ["opens", opened[0] instanceof IDataSession, true],
+        ["the driver is an IDataDriver", new MemoryDataDriver() instanceof IDataDriver, true],
+        ["the driver's name", new MemoryDataDriver().name, "memory"],
+        ["no scheme", Data_Open("memory")[1], "url must look like <driver>:<target>, got 'memory'"],
+        ["empty scheme", Data_Open(":x")[1], "url must look like <driver>:<target>, got ':x'"],
+        ["unknown driver", Data_Open("nosql:x")[1], "No data driver named 'nosql' (register it with Data_RegisterDriver)"],
+        ["null url", Data_Open(null)[1], "url cannot be null"],
+        ["not a driver", Data_RegisterDriver(__runtime_create_object()), "driver must implement IDataDriver"],
+        ["null driver", Data_RegisterDriver(null), "driver cannot be null"]
+    ]);
+}
+
+// A driver written "outside" the stdlib: wraps the memory driver, so it
+// shows registration, URL routing and contract checks on what it returns.
+class EchoDriver implements IDataDriver {
+    constructor(label) {
+        this.label = label;
+        this.targets = "";
+    }
+
+    name: string {
+        get {
+            return this.label;
+        }
+    }
+
+    open(target) {
+        this.targets = this.targets + target + ";";
+        if (target == "broken") {
+            return [__runtime_create_object(), null];
+        }
+        if (target == "shapeless") {
+            return 7;
+        }
+        if (target == "refuse") {
+            return [null, "connection refused"];
+        }
+        return new MemoryDataDriver().open("");
+    }
+}
+
+function test_custom_drivers() {
+    let driver = new EchoDriver("echo");
+    let registered = Data_RegisterDriver(driver);
+    let opened = Data_Open("echo://host/db?x=1");
+    return all([
+        ["registered", registered, null],
+        ["listed, sorted", Data_Drivers()[0] + "," + Data_Drivers()[1], "echo,memory"],
+        ["opened", opened[0] instanceof IDataSession, true],
+        ["error passed through", Data_Open("echo:refuse")[1], "connection refused"],
+        ["not a session", Data_Open("echo:broken")[1], "driver 'echo' returned a session that does not implement IDataSession"],
+        ["not a pair", Data_Open("echo:shapeless")[1], "driver 'echo' returned something other than [session, error]"],
+        ["target is the rest of the URL", driver.targets, "//host/db?x=1;refuse;broken;shapeless;"],
+        ["empty name", Data_RegisterDriver(new EchoDriver("")), "driver.name must be a non-empty string"]
+    ]);
+}
+
+function test_named_databases_are_shared() {
+    let a = Data_Open("memory:shared_test")[0];
+    let b = Data_Open("memory:shared_test")[0];
+    a.execute("CREATE TABLE t (x INTEGER)", []);
+    a.execute("INSERT INTO t VALUES (1)", []);
+    let seen = Data_Scalar(b, "SELECT COUNT(*) FROM t")[0];
+    let other = Data_Open("memory:")[0].execute("INSERT INTO t VALUES (1)", [])[1];
+    MemoryData_Drop("shared_test");
+    let fresh = Data_Open("memory:shared_test")[0].execute("INSERT INTO t VALUES (1)", [])[1];
+    return all([
+        ["visible to another session", seen, 1],
+        ["memory: is private", other, "Unknown table 't'"],
+        ["dropped", fresh, "Unknown table 't'"],
+        ["old sessions keep working", Data_Scalar(a, "SELECT COUNT(*) FROM t")[0], 1]
+    ]);
+}
+
+function test_helpers() {
+    let session = shop();
+    let rows = Data_Query(session, "SELECT id, name FROM items WHERE id < ? ORDER BY id", [3]);
+    let none = Data_Scalar(session, "SELECT name FROM items WHERE id = 99");
+    let cursor = new ArrayRowCursor(["a"], [[1], [2]]);
+    let read = Data_ReadAll(cursor);
+    return all([
+        ["rows", __runtime_array_length(rows[0]), 2],
+        ["row objects by column", rows[0][1].name, "book"],
+        ["id", rows[0][0].id, 1],
+        ["scalar", Data_Scalar(session, "SELECT name FROM items WHERE id = ?", [3])[0], "bag"],
+        ["scalar of no rows", none[0], null],
+        ["scalar error", Data_Scalar(session, "SELECT nope FROM items")[1], "Unknown column 'nope'"],
+        ["execute", Data_Execute(session, "DELETE FROM items WHERE id = ?", [3])[0], 1],
+        ["query error", Data_Query(session, "SELECT * FROM nowhere")[1], "Unknown table 'nowhere'"],
+        ["not a session", Data_Query(__runtime_create_object(), "SELECT 1")[1], "session must implement IDataSession"],
+        ["null session", Data_Execute(null, "SELECT 1")[1], "session cannot be null"],
+        ["read all", read[0][1].a, 2],
+        ["read all disposes", cursor.next(), false],
+        ["read all needs a cursor", Data_ReadAll(5)[1], "cursor must implement IRowCursor"]
+    ]);
+}
+
+function _addTwo(session) {
+    session.execute("INSERT INTO items (id, name) VALUES (?, ?)", [10, "a"]);
+    session.execute("INSERT INTO items (id, name) VALUES (?, ?)", [11, "b"]);
+    return null;
+}
+
+function _addThenFail(session) {
+    session.execute("INSERT INTO items (id, name) VALUES (?, ?)", [12, "c"]);
+    return "out of stock";
+}
+
+function test_transaction_helper() {
+    let session = shop();
+    let committed = Data_Transaction(session, _addTwo);
+    let failed = Data_Transaction(session, _addThenFail);
+    return all([
+        ["commit returns null", committed, null],
+        ["work kept", Data_Scalar(session, "SELECT COUNT(*) FROM items")[0], 5],
+        ["work error returned", failed, "out of stock"],
+        ["rolled back", Data_Scalar(session, "SELECT COUNT(*) FROM items WHERE id = 12")[0], 0]
+    ]);
+}
+
+function test_transactions() {
+    MemoryData_Drop("tx_test");
+    let session = Data_Open("memory:tx_test")[0];
+    session.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, stock INTEGER)", []);
+    session.execute("INSERT INTO items VALUES (1, 5), (2, 6), (3, null)", []);
+    let tx = session.begin()[0];
+    session.execute("DELETE FROM items", []);
+    session.execute("DROP TABLE items", []);
+    let twice = session.begin()[1];
+    tx.rollback();
+    let restored = Data_Scalar(session, "SELECT COUNT(*) FROM items")[0];
+    let tx2 = session.begin()[0];
+    session.execute("UPDATE items SET stock = 0", []);
+    tx2.commit();
+    let committed = Data_Scalar(session, "SELECT COUNT(*) FROM items WHERE stock = 0")[0];
+    let tx3 = session.begin()[0];
+    session.execute("INSERT INTO items (id) VALUES (50)", []);
+    tx3.dispose();
+    let disposedTx = Data_Scalar(session, "SELECT COUNT(*) FROM items WHERE id = 50")[0];
+    session.begin();
+    session.execute("INSERT INTO items (id) VALUES (51)", []);
+    session.dispose();
+    let other = Data_Open("memory:tx_test")[0];
+    return all([
+        ["is a transaction", tx instanceof IDataTransaction, true],
+        ["one at a time", twice, "A transaction is already active on this session"],
+        ["rollback restores dropped tables and rows", restored, 3],
+        ["commit keeps", committed, 3],
+        ["ended", tx.commit(), "The transaction has already ended"],
+        ["rollback after rollback", tx.rollback(), "The transaction has already ended"],
+        ["transaction dispose rolls back", disposedTx, 0],
+        ["session dispose rolls back", Data_Scalar(other, "SELECT COUNT(*) FROM items WHERE id = 51")[0], 0],
+        ["disposed session", session.query("SELECT 1", [])[1], "Cannot access disposed object: MemoryDataSession"],
+        ["disposed execute", session.execute("DELETE FROM items", [])[1], "Cannot access disposed object: MemoryDataSession"],
+        ["disposed begin", session.begin()[1], "Cannot access disposed object: MemoryDataSession"]
+    ]);
+}
+
+function test_transaction_dispose_rolls_back() {
+    let session = shop();
+    let tx = session.begin()[0];
+    session.execute("DELETE FROM items WHERE id = 1", []);
+    tx.dispose();
+    let after = Data_Scalar(session, "SELECT COUNT(*) FROM items")[0];
+    let tx2 = session.begin()[0];
+    session.execute("UPDATE items SET stock = 99 WHERE id = 2", []);
+    tx2.commit();
+    tx2.dispose();
+    return all([
+        ["dispose rolled back", after, 3],
+        ["dispose after commit keeps", Data_Scalar(session, "SELECT stock FROM items WHERE id = 2")[0], 99]
+    ]);
+}
+
+function test_select() {
+    let s = shop();
+    return all([
+        ["star order", column(s, "SELECT * FROM items", []), "1,2,3"],
+        ["where", column(s, "SELECT name FROM items WHERE price > 2 AND active", []), "book"],
+        ["order desc", column(s, "SELECT name FROM items ORDER BY price DESC", []), "bag,book,pen"],
+        ["order by alias", column(s, "SELECT price * 2 AS twice FROM items ORDER BY twice", []), "300c,2400c,6050c"],
+        ["order by two keys", column(s, "SELECT name FROM items ORDER BY active, name DESC", []), "bag,pen,book"],
+        ["nulls first", column(s, "SELECT name FROM items ORDER BY stock", []), "bag,book,pen"],
+        ["nulls last desc", column(s, "SELECT name FROM items ORDER BY stock DESC", []), "pen,book,bag"],
+        ["limit", column(s, "SELECT id FROM items ORDER BY id LIMIT 2", []), "1,2"],
+        ["offset", column(s, "SELECT id FROM items ORDER BY id LIMIT ? OFFSET ?", [5, 1]), "2,3"],
+        ["limit 0", column(s, "SELECT id FROM items LIMIT 0", []), ""],
+        ["count", column(s, "SELECT COUNT(*) FROM items WHERE stock IS NOT NULL", []), "2"],
+        ["count name", s.query("SELECT COUNT(*) AS n FROM items", [])[0].columns[0], "n"],
+        ["no FROM", column(s, "SELECT 1 + 2 * 3", []), "7"],
+        ["no FROM, false WHERE", column(s, "SELECT 1 WHERE FALSE", []), ""],
+        ["computed column name", s.query("SELECT price*2, name AS n FROM items", [])[0].columns[0], "price*2"],
+        ["alias", s.query("SELECT price*2, name AS n FROM items", [])[0].columns[1], "n"],
+        ["declared case", s.query("SELECT NAME FROM ITEMS", [])[0].columns[0], "NAME"],
+        ["is null", column(s, "SELECT id FROM items WHERE stock IS NULL", []), "3"],
+        ["not", column(s, "SELECT id FROM items WHERE NOT active", []), "3"],
+        ["or", column(s, "SELECT id FROM items WHERE id = 1 OR id = 3", []), "1,3"],
+        ["<>", column(s, "SELECT id FROM items WHERE id <> 2", []), "1,3"],
+        ["!=", column(s, "SELECT id FROM items WHERE id != 2", []), "1,3"],
+        ["<= >=", column(s, "SELECT id FROM items WHERE id >= 2 AND id <= 2", []), "2"],
+        ["int and float compare", column(s, "SELECT id FROM items WHERE price = 12", []), "2"],
+        ["strings", column(s, "SELECT id FROM items WHERE name > 'bag' ORDER BY name", []), "2,1"],
+        ["quoted identifier", column(s, "SELECT \"name\" FROM \"items\" WHERE id = 1", []), "pen"],
+        ["comment", column(s, "SELECT id -- the id\nFROM items WHERE id = 1;", []), "1"],
+        ["arithmetic", column(s, "SELECT (stock - 1) * 2 / 3 FROM items WHERE id = 1", []), "6"],
+        ["negation", column(s, "SELECT -id FROM items WHERE id = 2", []), "-2"],
+        ["null arithmetic", column(s, "SELECT stock + 1 FROM items WHERE id = 3", []), "null"],
+        ["null comparison", column(s, "SELECT id FROM items WHERE stock = NULL", []), ""],
+        ["three-valued OR", column(s, "SELECT id FROM items WHERE stock > 5 OR TRUE", []), "1,2,3"],
+        ["three-valued AND", column(s, "SELECT id FROM items WHERE NOT (stock > 5 AND FALSE)", []), "1,2,3"],
+        ["escaped quote", column(s, "SELECT 'it''s'", []), "it's"]
+    ]);
+}
+
+function test_cursor() {
+    let s = shop();
+    let cursor = s.query("SELECT id, name AS Label FROM items ORDER BY id", [])[0];
+    let before = cursor.get(0);
+    cursor.next();
+    let byIndex = cursor.get(1);
+    let byName = cursor.get("label");
+    let unknown = cursor.get("nope");
+    let outOfRange = cursor.get(5);
+    cursor.next();
+    cursor.next();
+    let last = cursor.get(0);
+    let end = cursor.next();
+    let afterEnd = cursor.get(0);
+    cursor.dispose();
+    return all([
+        ["is a cursor", cursor instanceof IRowCursor, true],
+        ["before next", before, null],
+        ["by index", byIndex, "pen"],
+        ["by name, any case", byName, "pen"],
+        ["unknown column", unknown, null],
+        ["index out of range", outOfRange, null],
+        ["last row", last, 3],
+        ["end", end, false],
+        ["after end", afterEnd, null],
+        ["after dispose", cursor.next(), false],
+        ["bad column type", new ArrayRowCursor(["a"], [[1]]).get(true), null]
+    ]);
+}
+
+function test_writes() {
+    let s = shop();
+    let inserted = s.execute("INSERT INTO items (name, id) VALUES (?, ?), (?, ?)", ["cup", 4, "mug", 5]);
+    let updated = s.execute("UPDATE items SET stock = stock * 2, active = FALSE WHERE stock IS NOT NULL", []);
+    let deleted = s.execute("DELETE FROM items WHERE active = FALSE AND stock > 10", []);
+    let s2 = shop();
+    return all([
+        ["insert count", inserted[0], 2],
+        ["defaults to NULL", column(s, "SELECT stock FROM items WHERE id = 4", []), "null"],
+        ["update count", updated[0], 2],
+        ["updated", column(s, "SELECT stock FROM items WHERE id = 2", []), "6"],
+        ["delete count", deleted[0], 1],
+        ["left", column(s, "SELECT id FROM items ORDER BY id", []), "2,3,4,5"],
+        ["REAL stores floats", column(s, "SELECT price FROM items WHERE id = 2", []), "1200c"],
+        ["delete all", s2.execute("DELETE FROM items", [])[0], 3],
+        ["create returns 0", s2.execute("CREATE TABLE t2 (a TEXT)", [])[0], 0],
+        ["if not exists", s2.execute("CREATE TABLE IF NOT EXISTS t2 (a TEXT)", [])[1], null],
+        ["drop", s2.execute("DROP TABLE t2", [])[1], null],
+        ["drop if exists", s2.execute("DROP TABLE IF EXISTS t2", [])[1], null],
+        ["varchar(n) and synonyms", s2.execute("CREATE TABLE t3 (a VARCHAR(20), b BIGINT, c DOUBLE, d BOOL, e STRING, f FLOAT)", [])[1], null]
+    ]);
+}
+
+function test_statements_are_atomic() {
+    let s = shop();
+    let insert = s.execute("INSERT INTO items (id, name) VALUES (7, 'ok'), (1, 'clash')", []);
+    let update = s.execute("UPDATE items SET id = 1", []);
+    let typed = s.execute("UPDATE items SET stock = 'many' WHERE id = 3", []);
+    return all([
+        ["duplicate key", insert[1], "Duplicate primary key 1 in table 'items'"],
+        ["nothing inserted", column(s, "SELECT COUNT(*) FROM items", []), "3"],
+        ["update duplicate", update[1], "Duplicate primary key 1 in table 'items'"],
+        ["ids unchanged", column(s, "SELECT id FROM items", []), "1,2,3"],
+        ["type error", typed[1], "Column 'stock' expects INTEGER, got string"],
+        ["duplicate within a batch", s.execute("INSERT INTO items (id, name) VALUES (8, 'a'), (8, 'b')", [])[1], "Duplicate primary key 8 in table 'items'"],
+        ["keys freed by delete", s.execute("DELETE FROM items WHERE id = 1", [])[0], 1],
+        ["key reusable", s.execute("INSERT INTO items (id, name) VALUES (1, 'again')", [])[0], 1]
+    ]);
+}
+
+function test_text_keys() {
+    let s = Data_Open("memory:")[0];
+    s.execute("CREATE TABLE users (email TEXT PRIMARY KEY, age INTEGER)", []);
+    s.execute("INSERT INTO users VALUES ('a@x', 1)", []);
+    return all([
+        ["text key clash", s.execute("INSERT INTO users VALUES ('a@x', 2)", [])[1], "Duplicate primary key 'a@x' in table 'users'"],
+        ["different key", s.execute("INSERT INTO users VALUES ('b@x', 2)", [])[0], 1],
+        ["REAL key", s.execute("CREATE TABLE p (x REAL PRIMARY KEY)", [])[1], "PRIMARY KEY column 'x' must be INTEGER or TEXT"],
+        ["two keys", s.execute("CREATE TABLE p (x INTEGER PRIMARY KEY, y TEXT PRIMARY KEY)", [])[1], "Only one PRIMARY KEY column is allowed"],
+        ["key not null", s.execute("INSERT INTO users (age) VALUES (3)", [])[1], "Column 'email' of table 'users' cannot be NULL"]
+    ]);
+}
+
+function test_errors() {
+    let s = shop();
+    return all([
+        ["unknown table", s.execute("DELETE FROM nope", [])[1], "Unknown table 'nope'"],
+        ["unknown column in empty result", s.query("SELECT id FROM items WHERE nope = 1 AND FALSE", [])[1], "Unknown column 'nope'"],
+        ["unknown column in insert", s.execute("INSERT INTO items (nope) VALUES (1)", [])[1], "Unknown column 'nope'"],
+        ["unknown column in set", s.execute("UPDATE items SET nope = 1", [])[1], "Unknown column 'nope'"],
+        ["column in VALUES", s.execute("INSERT INTO items (id, name) VALUES (id, 'x')", [])[1], "Unknown column 'id'"],
+        ["column given twice", s.execute("INSERT INTO items (id, id) VALUES (1, 2)", [])[1], "Column 'id' is given twice"],
+        ["value count", s.execute("INSERT INTO items VALUES (1)", [])[1], "INSERT has 5 columns but 1 values"],
+        ["not null", s.execute("INSERT INTO items (id) VALUES (9)", [])[1], "Column 'name' of table 'items' cannot be NULL"],
+        ["type", s.execute("INSERT INTO items (id, name) VALUES ('9', 'x')", [])[1], "Column 'id' expects INTEGER, got string"],
+        ["exists", s.execute("CREATE TABLE items (a TEXT)", [])[1], "Table 'items' already exists"],
+        ["column twice", s.execute("CREATE TABLE z (a TEXT, A INTEGER)", [])[1], "Column 'A' is declared twice"],
+        ["drop missing", s.execute("DROP TABLE z", [])[1], "Unknown table 'z'"],
+        ["param count", s.execute("DELETE FROM items WHERE id = ?", [])[1], "Expected 1 parameters, got 0"],
+        ["param type", s.execute("DELETE FROM items WHERE id = ?", [[1]])[1], "Parameter 1 has unsupported type array"],
+        ["params not array", s.execute("DELETE FROM items", 5)[1], "params must be an array"],
+        ["sql not string", s.query(5, [])[1], "sql must be a string"],
+        ["query needs SELECT", s.query("DELETE FROM items", [])[1], "query() needs a SELECT; use execute() for other statements"],
+        ["execute refuses SELECT", s.execute("SELECT 1", [])[1], "execute() does not return rows; use query() for SELECT"],
+        ["incomparable", s.query("SELECT id FROM items WHERE name = 1", [])[1], "Cannot compare string with integer"],
+        ["order incomparable", s.query("SELECT id FROM items ORDER BY ?", [1])[1], null],
+        ["where not boolean", s.query("SELECT id FROM items WHERE id", [])[1], "WHERE needs a boolean, got integer"],
+        ["and not boolean", s.query("SELECT 1 WHERE 1 AND TRUE", [])[1], "AND needs booleans, got integer"],
+        ["or right side", s.query("SELECT 1 WHERE FALSE OR 'x'", [])[1], "OR needs booleans, got string"],
+        ["not not boolean", s.query("SELECT NOT 1", [])[1], "NOT needs a boolean, got integer"],
+        ["negate text", s.query("SELECT -'a'", [])[1], "Cannot negate a string"],
+        ["arithmetic types", s.query("SELECT name + 1 FROM items", [])[1], "Cannot apply + to string and integer"],
+        ["division by zero", s.query("SELECT 1 / 0", [])[1], "Division by zero"],
+        ["float division by zero", s.query("SELECT 1.5 / 0.0", [])[1], "Division by zero"],
+        ["limit type", s.query("SELECT id FROM items LIMIT 'x'", [])[1], "LIMIT must be a non-negative integer"],
+        ["negative offset", s.query("SELECT id FROM items LIMIT 1 OFFSET -1", [])[1], "OFFSET must be a non-negative integer"],
+        ["limit column", s.query("SELECT id FROM items LIMIT id", [])[1], "LIMIT cannot refer to columns"],
+        ["star needs FROM", s.query("SELECT *", [])[1], "SQL error at position 9: expected FROM, found end of statement"],
+        ["column without table", s.query("SELECT x", [])[1], "Unknown column 'x'"]
+    ]);
+}
+
+function test_syntax_errors() {
+    let s = shop();
+    let deep = "SELECT ";
+    let i = 0;
+    while (i < 25) {
+        deep = deep + "(";
+        i = i + 1;
+    }
+    let chain = "SELECT 1 WHERE TRUE";
+    i = 0;
+    while (i < 60) {
+        chain = chain + " AND TRUE";
+        i = i + 1;
+    }
+    return all([
+        ["unknown statement", s.execute("SELEC 1", [])[1], "SQL error at position 1: expected SELECT, INSERT, UPDATE, DELETE, CREATE or DROP, found 'SELEC'"],
+        ["position", s.execute("DELETE items", [])[1], "SQL error at position 8: expected FROM, found 'items'"],
+        ["unterminated", s.query("SELECT 'abc", [])[1], "SQL error at position 8: unterminated quoted text"],
+        ["bad character", s.query("SELECT 1 # 2", [])[1], "SQL error at position 10: unexpected character '#'"],
+        ["bad number", s.query("SELECT 12abc", [])[1], "SQL error at position 8: invalid number"],
+        ["two statements", s.execute("DELETE FROM items; DELETE FROM items", [])[1], "SQL error at position 20: only one statement per call"],
+        ["trailing tokens", s.query("SELECT 1 2", [])[1], "SQL error at position 10: expected end of statement, found '2'"],
+        ["reserved word as column", s.query("SELECT FROM items", [])[1], "SQL error at position 8: expected column name, found 'FROM'"],
+        ["unknown type", s.execute("CREATE TABLE z (a DATE)", [])[1], "SQL error at position 19: unknown column type 'DATE' (use INTEGER, REAL, TEXT or BOOLEAN)"],
+        ["count mixed", s.query("SELECT COUNT(*), id FROM items", [])[1], "SQL error at position 16: COUNT(*) is only allowed as the whole SELECT list"],
+        ["count in expression", s.query("SELECT 1 + COUNT(*) FROM items", [])[1], "SQL error at position 12: COUNT(*) is only allowed as the whole SELECT list"],
+        ["empty quoted identifier", s.query("SELECT \"\" FROM items", [])[1], "SQL error at position 8: empty quoted identifier"],
+        ["nesting limit", s.query(deep + "1", [])[1], "SQL error at position 28: expression nested too deeply"],
+        ["chain limit", s.query(chain, [])[1], "SQL error at position 1: expression too complex (more than 48 levels)"],
+        ["empty", s.query("", [])[1], "SQL error at position 1: expected SELECT, INSERT, UPDATE, DELETE, CREATE or DROP, found end of statement"]
+    ]);
+}
+
+function test_sql_text() {
+    return all([
+        ["quote", Sql_QuoteString("it's"), "'it''s'"],
+        ["quote empty", Sql_QuoteString(""), "''"],
+        ["quote null", Sql_QuoteString(null), "text cannot be null"],
+        ["quote type", Sql_QuoteString(1), "text must be a string"],
+        ["null literal", Sql_Literal(null)[0], "NULL"],
+        ["int literal", Sql_Literal(0 - 42)[0], "-42"],
+        ["float literal", Sql_Literal(1.25)[0], "1.25"],
+        ["whole float literal", Sql_Literal(3.0)[0], "3.0"],
+        ["bool literals", Sql_Literal(true)[0] + Sql_Literal(false)[0], "TRUEFALSE"],
+        ["text literal", Sql_Literal("o'k")[0], "'o''k'"],
+        ["array literal", Sql_Literal([1])[1], "Cannot write a array as an SQL literal"],
+        ["bind", Sql_Bind("SELECT * FROM t WHERE a = ? AND b = ?", [1, "x'y"])[0], "SELECT * FROM t WHERE a = 1 AND b = 'x''y'"],
+        ["bind skips quotes and comments", Sql_Bind("SELECT '?', \"?\" -- ?\nFROM t WHERE a = ?", [2])[0], "SELECT '?', \"?\" -- ?\nFROM t WHERE a = 2"],
+        ["too few params", Sql_Bind("? ?", [1])[1], "sql has more placeholders than params (1)"],
+        ["too many params", Sql_Bind("?", [1, 2])[1], "sql has 1 placeholders but 2 params were given"],
+        ["bad param", Sql_Bind("?", [[1]])[1], "Parameter 1: Cannot write a array as an SQL literal"],
+        ["null params", Sql_Bind("SELECT 1", null)[0], "SELECT 1"],
+        ["params type", Sql_Bind("SELECT 1", 5)[1], "params must be an array"],
+        ["null sql", Sql_Bind(null, [])[1], "sql cannot be null"],
+        ["sql type", Sql_Bind(5, [])[1], "sql must be a string"]
+    ]);
+}
+
+function test_types_are_exported() {
+    let db = new MemoryDatabase();
+    let session = new MemoryDataSession(db);
+    let tx = session.begin()[0];
+    return all([
+        ["session class", session instanceof IDataSession, true],
+        ["transaction class", tx instanceof MemoryDataTransaction, true],
+        ["database snapshot", __runtime_value_kind(db.snapshot()), "object"]
+    ]);
+}

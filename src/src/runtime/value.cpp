@@ -254,6 +254,25 @@ std::vector<std::string> Value::object_keys() const {
     return keys;
 }
 
+bool Value::equals(const Value& other) const {
+    if (type_ != other.type_) {
+        return false;
+    }
+    switch (type_) {
+        case ValueType::Null:     return true;
+        case ValueType::Boolean:  return boolean_ == other.boolean_;
+        case ValueType::Integer:  return integer_ == other.integer_;
+        case ValueType::Float:    return float_ == other.float_;
+        case ValueType::String:   return as_string() == other.as_string();
+        case ValueType::Array:    return array_ == other.array_;
+        case ValueType::Object:   return object_ == other.object_;
+        case ValueType::Function: return as_function() == other.as_function();
+        case ValueType::Class:    return as_class() == other.as_class();
+        case ValueType::Instance: return as_instance() == other.as_instance();
+    }
+    return false;
+}
+
 bool Value::is_truthy() const {
     switch (type_) {
         case ValueType::Null:

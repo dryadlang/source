@@ -1,0 +1,149 @@
+// @std/data/conformance.dryad
+// A conformance check for data providers. A provider's own tests call
+// DataConformance_Run("<driver>:<target>") against a scratch database and
+// expect an empty array: each entry is a contract rule the provider breaks.
+//
+// It only uses portable SQL (CREATE TABLE with INTEGER and TEXT columns,
+// INSERT with ? parameters, SELECT ... ORDER BY, DELETE, DROP TABLE), so any
+// SQL database can pass it. It creates and drops a table named by `table`
+// (default "dryad_conformance").
+
+import { IDataSession, IRowCursor, IDataTransaction } from "@std/data/contracts";
+import { Data_Open } from "@std/data/data_access";
+
+function _DataConf_IsPair(value) {
+    return __runtime_value_kind(value) == "array" && __runtime_array_length(value) == 2;
+}
+
+function _DataConf_Count(session, table) {
+    let result = session.query("SELECT id FROM " + table, []);
+    if (!_DataConf_IsPair(result) || result[1] != null) {
+        return 0 - 1;
+    }
+    let n = 0;
+    while (result[0].next() == true) {
+        n = n + 1;
+    }
+    result[0].dispose();
+    return n;
+}
+
+// Returns an array of failure messages (empty when the provider conforms).
+function DataConformance_Run(url, table = "dryad_conformance") {
+    let failures = [];
+    let opened = Data_Open(url);
+    if (opened[1] != null) {
+        __runtime_array_push(failures, "open: " + opened[1]);
+        return failures;
+    }
+    let session = opened[0];
+    if (!(session instanceof IDataSession)) {
+        __runtime_array_push(failures, "open: the session does not implement IDataSession");
+        return failures;
+    }
+
+    session.execute("DROP TABLE " + table, []);
+    let created = session.execute("CREATE TABLE " + table + " (id INTEGER, name TEXT)", []);
+    if (!_DataConf_IsPair(created) || created[1] != null) {
+        __runtime_array_push(failures, "execute(CREATE TABLE) must return [count, null]");
+        session.dispose();
+        return failures;
+    }
+
+    // execute: parameters and the affected-row count.
+    let inserted = session.execute("INSERT INTO " + table + " (id, name) VALUES (?, ?)", [1, "one"]);
+    if (!_DataConf_IsPair(inserted) || inserted[1] != null || inserted[0] != 1) {
+        __runtime_array_push(failures, "execute(INSERT one row) must return [1, null]");
+    }
+    session.execute("INSERT INTO " + table + " (id, name) VALUES (?, ?)", [2, "it's two"]);
+    session.execute("INSERT INTO " + table + " (id, name) VALUES (?, ?)", [3, null]);
+
+    // query: a cursor with columns, next, get by name and index.
+    let queried = session.query("SELECT id, name FROM " + table + " ORDER BY id", []);
+    if (!_DataConf_IsPair(queried) || queried[1] != null || !(queried[0] instanceof IRowCursor)) {
+        __runtime_array_push(failures, "query(SELECT) must return [IRowCursor, null]");
+    } else {
+        let cursor = queried[0];
+        let columns = cursor.columns;
+        if (__runtime_value_kind(columns) != "array" || __runtime_array_length(columns) != 2) {
+            __runtime_array_push(failures, "cursor.columns must be an array of the 2 selected names");
+        }
+        if (cursor.get(0) != null) {
+            __runtime_array_push(failures, "cursor.get before next() must be null");
+        }
+        let seen = "";
+        while (cursor.next() == true) {
+            let name = cursor.get("name");
+            if (cursor.get(1) != name) {
+                __runtime_array_push(failures, "cursor.get(1) and get(\"name\") must agree");
+            }
+            if (name == null) {
+                name = "NULL";
+            }
+            seen = seen + __int_to_string(cursor.get("id")) + "=" + name + ";";
+        }
+        if (seen != "1=one;2=it's two;3=NULL;") {
+            __runtime_array_push(failures, "rows read back as '" + seen + "', expected '1=one;2=it's two;3=NULL;'");
+        }
+        if (cursor.next() != false) {
+            __runtime_array_push(failures, "cursor.next after the end must stay false");
+        }
+        cursor.dispose();
+        cursor.dispose();
+    }
+
+    // Parameters are values, never SQL.
+    let tricky = session.query("SELECT id FROM " + table + " WHERE name = ?", ["x' OR '1'='1"]);
+    if (!_DataConf_IsPair(tricky) || tricky[1] != null) {
+        __runtime_array_push(failures, "query with a quote in a parameter must succeed");
+    } else {
+        if (tricky[0].next() != false) {
+            __runtime_array_push(failures, "a parameter must be bound as a value, not spliced into the SQL");
+        }
+        tricky[0].dispose();
+    }
+
+    // Errors are returned, not thrown.
+    let bad = session.query("SELECT FROM WHERE", []);
+    if (!_DataConf_IsPair(bad) || __runtime_value_kind(bad[1]) != "string") {
+        __runtime_array_push(failures, "invalid SQL must return [null, error string]");
+    }
+
+    // Transactions: rollback discards, commit keeps.
+    let begun = session.begin();
+    if (!_DataConf_IsPair(begun) || begun[1] != null || !(begun[0] instanceof IDataTransaction)) {
+        __runtime_array_push(failures, "begin() must return [IDataTransaction, null]");
+    } else {
+        session.execute("DELETE FROM " + table, []);
+        if (begun[0].rollback() != null) {
+            __runtime_array_push(failures, "rollback() must return null");
+        }
+        if (_DataConf_Count(session, table) != 3) {
+            __runtime_array_push(failures, "rollback() must undo the changes made in the transaction");
+        }
+        let again = session.begin();
+        if (_DataConf_IsPair(again) && again[1] == null) {
+            session.execute("INSERT INTO " + table + " (id, name) VALUES (?, ?)", [4, "four"]);
+            if (again[0].commit() != null) {
+                __runtime_array_push(failures, "commit() must return null");
+            }
+            if (_DataConf_Count(session, table) != 4) {
+                __runtime_array_push(failures, "commit() must keep the changes made in the transaction");
+            }
+            if (__runtime_value_kind(again[0].commit()) != "string") {
+                __runtime_array_push(failures, "commit() on an ended transaction must return an error");
+            }
+        } else {
+            __runtime_array_push(failures, "begin() must work again after a rollback");
+        }
+    }
+
+    session.execute("DROP TABLE " + table, []);
+    session.dispose();
+    let closed = session.begin();
+    if (!_DataConf_IsPair(closed) || __runtime_value_kind(closed[1]) != "string") {
+        __runtime_array_push(failures, "begin() after dispose() must return an error");
+    }
+    session.dispose();
+    return failures;
+}

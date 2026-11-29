@@ -116,7 +116,7 @@ TEST_F(CliTest, HelpAndVersion) {
     for (const char* flag : {"--version", "-v"}) {
         const auto r = run(flag);
         EXPECT_EQ(r.exit_code, 0) << flag;
-        EXPECT_EQ(r.out, "dryad 2.0.0\n") << flag;
+        EXPECT_EQ(r.out, std::string("dryad ") + DRYAD_VERSION + "\n") << flag;
     }
 }
 
@@ -289,6 +289,36 @@ TEST_F(CliTest, LinkAndInstallReportErrors) {
     r = run("install missing.toml --modules mods");
     EXPECT_EQ(r.exit_code, 1);
     EXPECT_TRUE(contains(r.err, "Error: ")) << r.err;
+}
+
+// An installation is `<prefix>/bin/dryad` plus `<prefix>/share/dryad/stdlib`:
+// moved anywhere, with no environment, it must find its own standard library.
+TEST_F(CliTest, AnInstalledBinaryFindsTheStdlibNextToIt) {
+    const fs::path prefix = dir_ / "prefix";
+    fs::create_directories(prefix / "bin");
+    fs::create_directories(prefix / "share" / "dryad");
+    fs::copy_file(DRYAD_CLI_BINARY, prefix / "bin" / "dryad");
+    fs::permissions(prefix / "bin" / "dryad", fs::perms::owner_all);
+    fs::copy(DRYAD_STDLIB_DIR, prefix / "share" / "dryad" / "stdlib", fs::copy_options::recursive);
+    write("uses_std.dryad",
+          "import { List } from \"@std/collections\";\n"
+          "let l = new List();\n"
+          "l.add(7);\n"
+          "print(l.count);\n");
+
+    const fs::path out = dir_ / ".installed_stdout";
+    const std::string command = "cd " + shell_quote(dir_.string()) + " && env -u DRYAD_STDLIB_DIR " +
+                                shell_quote((prefix / "bin" / "dryad").string()) + " uses_std.dryad >" +
+                                shell_quote(out.string()) + " 2>&1 </dev/null";
+    const int status = std::system(command.c_str());
+    EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0) << read_text(out);
+    EXPECT_EQ(read_text(out), "1\n");
+
+    // The binary reads the copy next to it, not the build tree it was built in:
+    // with the modules gone from that copy the same run fails.
+    fs::remove_all(prefix / "share" / "dryad" / "stdlib" / "@std");
+    const int missing = std::system(command.c_str());
+    EXPECT_TRUE(WIFEXITED(missing) && WEXITSTATUS(missing) != 0);
 }
 
 TEST_F(CliTest, StdlibDirCanBeOverridden) {

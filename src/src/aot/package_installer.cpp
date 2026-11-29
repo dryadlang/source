@@ -3,6 +3,7 @@
 #include "dryad/aot/library_linker.h"
 #include "dryad/aot/native_linker.h"
 #include "dryad/runtime/package_manifest.h"
+#include "dryad/common/install_layout.h"
 #include "dryad/common/utils.h"
 #include <cstdlib>
 #include <filesystem>
@@ -92,10 +93,7 @@ PackageInstallResult install_package(const std::string& manifest_path,
         const std::filesystem::path modules_root = modules_dir;
         std::filesystem::create_directories(modules_root);
 
-        std::string stdlib_root = "stdlib";
-        if (const char* env = std::getenv("DRYAD_STDLIB_DIR")) {
-            stdlib_root = env;
-        }
+        const std::string stdlib_root = dryad::install_layout::stdlib_root("stdlib");
 
         for (const auto& dependency : manifest.dependencies) {
             install_dependency(dependency, modules_root, stdlib_root);

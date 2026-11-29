@@ -29,6 +29,29 @@ std::string errno_text(const char* what, int error) {
     return std::string(what) + ": " + std::strerror(error);
 }
 
+// A pipe whose ends are closed on exec. pipe2 is atomic but Linux-only (and
+// the BSDs); elsewhere the flag is set right after, which is enough here since
+// children are started with posix_spawn and only the intended ends are dup'ed.
+bool make_cloexec_pipe(int fds[2]) {
+#if defined(__linux__)
+    return ::pipe2(fds, O_CLOEXEC) == 0;
+#else
+    if (::pipe(fds) != 0) {
+        return false;
+    }
+    for (int index = 0; index < 2; ++index) {
+        if (::fcntl(fds[index], F_SETFD, FD_CLOEXEC) != 0) {
+            const int saved = errno;
+            ::close(fds[0]);
+            ::close(fds[1]);
+            errno = saved;
+            return false;
+        }
+    }
+    return true;
+#endif
+}
+
 // Strings of a Dryad array, checked: no NUL, since they become C strings.
 std::vector<std::string> string_list(const Value& value, const char* what) {
     if (!value.is_array()) {
@@ -104,7 +127,7 @@ public:
             return "";
         }
         int fds[2];
-        if (::pipe2(fds, O_CLOEXEC) != 0) {
+        if (!make_cloexec_pipe(fds)) {
             return errno_text("pipe", errno);
         }
         // fds[0] reads, fds[1] writes. The child gets the end it uses.

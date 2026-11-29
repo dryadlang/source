@@ -8,12 +8,17 @@
 #include "dryad/compiler/validator.h"
 #include "dryad/runtime/library_module.h"
 #include "dryad/runtime/package_installer.h"
+#include "dryad/common/install_layout.h"
 #include "dryad/common/utils.h"
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <string>
 #include <vector>
+
+#ifndef DRYAD_VERSION
+#define DRYAD_VERSION "unknown"
+#endif
 
 #ifndef DRYAD_STDLIB_DIR
 #define DRYAD_STDLIB_DIR "stdlib"
@@ -30,7 +35,7 @@
 namespace {
 
 void print_help() {
-    std::cout << "Dryad Programming Language v2.0.0\n\n";
+    std::cout << "Dryad Programming Language v" << DRYAD_VERSION << "\n\n";
     std::cout << "Usage:\n";
     std::cout << "  dryad [--allow-net] [--vm] <script.dryad> [args...]\n";
     std::cout << "                                                Run a Dryad script; args go to @std/process\n";
@@ -53,8 +58,8 @@ void print_help() {
     std::cout << "  --native        With --lib, also emit native .so companion\n";
     std::cout << "  --link-lib      Link a compiled .dyl when using --aot/--link/--executable\n\n";
     std::cout << "Environment:\n";
-    std::cout << "  DRYAD_STDLIB_DIR      Override stdlib path (default: "
-              << DRYAD_STDLIB_DIR << ")\n";
+    std::cout << "  DRYAD_STDLIB_DIR      Override stdlib path (default: ../share/dryad/stdlib\n"
+              << "                        next to the binary, else " << DRYAD_STDLIB_DIR << ")\n";
     std::cout << "  DRYAD_ALLOW_NET       Set to 1 or true to enable network access\n";
     std::cout << "  DRYAD_LIBRARY_PATH    Extra library search paths (colon-separated)\n";
     std::cout << "  DRYAD_VM_MAX_STEPS    VM instruction budget (0 = unlimited)\n";
@@ -63,11 +68,7 @@ void print_help() {
 }
 
 std::string stdlib_root() {
-    const char* env = std::getenv("DRYAD_STDLIB_DIR");
-    if (env != nullptr && env[0] != '\0') {
-        return env;
-    }
-    return DRYAD_STDLIB_DIR;
+    return dryad::install_layout::stdlib_root(DRYAD_STDLIB_DIR);
 }
 
 bool network_allowed_from_env() {
@@ -376,7 +377,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (arg == "--version" || arg == "-v") {
-        std::cout << "dryad 2.0.0\n";
+        std::cout << "dryad " << DRYAD_VERSION << "\n";
         return 0;
     }
     if (arg == "check") {

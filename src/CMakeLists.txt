@@ -13,6 +13,7 @@ option(DRYAD_BUILD_BENCHMARKS "Build benchmarks" OFF)
 option(DRYAD_ENABLE_COVERAGE "Enable code coverage" OFF)
 option(DRYAD_ENABLE_SANITIZERS "Enable sanitizers (ASAN, UBSAN)" OFF)
 option(DRYAD_ENABLE_TLS "Enable TLS support via OpenSSL" ON)
+option(DRYAD_REQUIRE_TLS "Fail the configuration instead of building without TLS when OpenSSL is missing (releases)" OFF)
 
 # =============================================================================
 # Compiler Flags
@@ -57,6 +58,7 @@ include_directories(${PROJECT_SOURCE_DIR}/include)
 # Common utilities
 add_library(dryad_common STATIC
     src/common/utils.cpp
+    src/common/install_layout.cpp
 )
 target_include_directories(dryad_common PUBLIC include)
 
@@ -102,6 +104,8 @@ if(DRYAD_ENABLE_TLS)
         target_compile_definitions(dryad_runtime PUBLIC DRYAD_HAS_TLS)
         target_link_libraries(dryad_runtime PUBLIC OpenSSL::SSL OpenSSL::Crypto)
         message(STATUS "TLS support enabled (OpenSSL)")
+    elseif(DRYAD_REQUIRE_TLS)
+        message(FATAL_ERROR "DRYAD_REQUIRE_TLS is set but OpenSSL was not found")
     else()
         message(STATUS "TLS support disabled (OpenSSL not found)")
     endif()
@@ -156,6 +160,7 @@ add_executable(dryad
 )
 target_link_libraries(dryad PRIVATE dryad_compiler dryad_runtime dryad_aot)
 target_compile_definitions(dryad PRIVATE
+    DRYAD_VERSION="${PROJECT_VERSION}"
     DRYAD_STDLIB_DIR="${PROJECT_SOURCE_DIR}/stdlib"
     DRYAD_AOT_RUNTIME_SRC="${PROJECT_SOURCE_DIR}/src/aot/aot_runtime.c"
     DRYAD_INCLUDE_DIR="${PROJECT_SOURCE_DIR}/include"
@@ -188,6 +193,7 @@ if(DRYAD_BUILD_TESTS)
     # Unit tests
     add_executable(unit_tests
         tests/unit/sample_test.cpp
+        tests/unit/install_layout_test.cpp
         tests/unit/value_test.cpp
         tests/unit/reference_equality_test.cpp
         tests/unit/lexer_test.cpp
@@ -313,6 +319,7 @@ if(DRYAD_BUILD_TESTS)
         DRYAD_STDLIB_DIR="${PROJECT_SOURCE_DIR}/stdlib"
         DRYAD_EXAMPLE_DIR="${DRYAD_EXAMPLE_DIR}"
         DRYAD_CLI_BINARY="$<TARGET_FILE:dryad>"
+        DRYAD_VERSION="${PROJECT_VERSION}"
     )
     # cli_test.cpp runs the built `dryad` binary.
     add_dependencies(integration_tests dryad)

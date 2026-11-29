@@ -1,0 +1,160 @@
+name: Release
+
+# Pushing a tag vX.Y.Z builds Dryad for every supported platform and publishes
+# a GitHub release with one archive per platform and a checksum file.
+#
+# Archive layout (what `dryad` expects, see install_layout.h):
+#   dryad-<version>-<target>/bin/dryad
+#   dryad-<version>-<target>/share/dryad/stdlib/...
+
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+*"]
+  # A change to this file builds every platform (nothing is published), so a
+  # broken release pipeline is found in the pull request, not on release day.
+  pull_request:
+    paths: [".github/workflows/release.yml"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to (re)build and publish, for example v2.1.0"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    name: Check the tag matches the project version
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      version: ${{ steps.tag.outputs.version }}
+      prerelease: ${{ steps.tag.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+      - id: tag
+        run: |
+          declared=$(sed -n 's/^project(Dryad VERSION \([0-9.]*\).*/\1/p' src/CMakeLists.txt)
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            tag="v$declared-pr"
+          else
+            tag="${{ github.event.inputs.tag || github.ref_name }}"
+          fi
+          version="${tag#v}"
+          core="${version%%-*}"
+          if [ "$core" != "$declared" ]; then
+            echo "::error::tag $tag does not match project(Dryad VERSION $declared) in src/CMakeLists.txt"
+            exit 1
+          fi
+          case "$version" in *-*) prerelease=true ;; *) prerelease=false ;; esac
+          {
+            echo "tag=$tag"
+            echo "version=$version"
+            echo "prerelease=$prerelease"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: version
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-linux, os: ubuntu-22.04 }
+          - { target: aarch64-linux, os: ubuntu-22.04-arm }
+          - { target: x86_64-macos, os: macos-15-intel }
+          - { target: aarch64-macos, os: macos-15 }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.sha || needs.version.outputs.tag }}
+          submodules: recursive
+
+      - name: Toolchain (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake ninja-build libssl-dev
+
+      - name: Toolchain (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ninja openssl@3
+
+      # OpenSSL is linked statically so the binary does not depend on the
+      # libssl of the machine it is installed on.
+      - name: Configure
+        run: |
+          args=(-DCMAKE_BUILD_TYPE=Release -DDRYAD_BUILD_TESTS=ON -DOPENSSL_USE_STATIC_LIBS=ON -DDRYAD_REQUIRE_TLS=ON)
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            args+=("-DOPENSSL_ROOT_DIR=$(brew --prefix openssl@3)" -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0)
+          fi
+          cmake -S src -B src/build -G Ninja "${args[@]}"
+
+      - name: Build
+        run: cmake --build src/build --parallel
+
+      # The AOT suites compile to native code with whichever `clang` the runner
+      # has: ubuntu-22.04's is too old for the IR, and on macOS the linking
+      # step is Linux-only today. The AOT tools are not part of the archive and
+      # the full suite runs on every pull request (ci.yml).
+      - name: Test
+        run: ctest --test-dir src/build --output-on-failure --timeout 300 -E 'AotTest\.'
+
+      - name: Package
+        run: |
+          name="dryad-${{ needs.version.outputs.version }}-${{ matrix.target }}"
+          cmake --install src/build --prefix "dist/$name" --strip
+          rm -rf "dist/$name/share/doc"
+          cp src/LICENSE "dist/$name/LICENSE"
+          "dist/$name/bin/dryad" --version
+          tar -C dist -czf "$name.tar.gz" "$name"
+          if command -v sha256sum >/dev/null; then sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+          else shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"; fi
+
+      - name: Check the archive works from another directory
+        run: |
+          mkdir -p "$RUNNER_TEMP/unpacked" && tar -C "$RUNNER_TEMP/unpacked" -xzf "dryad-${{ needs.version.outputs.version }}-${{ matrix.target }}.tar.gz"
+          cd "$RUNNER_TEMP"
+          printf 'import { List } from "@std/collections";\nlet l = new List();\nl.add(1);\nprint(l.count);\n' > check.dryad
+          out=$(env -u DRYAD_STDLIB_DIR "$RUNNER_TEMP/unpacked/dryad-${{ needs.version.outputs.version }}-${{ matrix.target }}/bin/dryad" check.dryad)
+          test "$out" = "1"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dryad-${{ matrix.target }}
+          path: |
+            dryad-*.tar.gz
+            dryad-*.tar.gz.sha256
+
+  publish:
+    name: Publish the release
+    if: github.event_name != 'pull_request'
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: assets
+          merge-multiple: true
+      - name: Checksums of every archive in one file
+        working-directory: assets
+        run: cat dryad-*.tar.gz.sha256 | sort -k2 > SHA256SUMS && rm dryad-*.tar.gz.sha256 && cat SHA256SUMS
+      - name: Create or update the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag="${{ needs.version.outputs.tag }}"
+          flags=""
+          [ "${{ needs.version.outputs.prerelease }}" = "true" ] && flags="--prerelease"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" assets/* --clobber
+          else
+            gh release create "$tag" assets/* --title "Dryad $tag" --generate-notes --verify-tag $flags
+          fi

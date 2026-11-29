@@ -129,7 +129,7 @@ function test_options() {
             cwd_state = "stdout was " + show(pwd[0].stdout);
         }
     } else {
-        if (pwd[1] != unsupported) {
+        if (pwd[1] != "Cannot start 'pwd': " + unsupported) {
             cwd_state = "error was " + show(pwd[1]);
         }
     }

@@ -97,11 +97,12 @@ jobs:
       - name: Build
         run: cmake --build src/build --parallel
 
-      # One AOT test feeds LLVM IR to whichever `clang` the runner has, and the
-      # IR needs a newer one than ubuntu-22.04 ships. The AOT tools are not part
-      # of the archive and the full suite runs on every pull request (ci.yml).
+      # The AOT suites compile to native code with whichever `clang` the runner
+      # has: ubuntu-22.04's is too old for the IR, and on macOS the linking
+      # step is Linux-only today. The AOT tools are not part of the archive and
+      # the full suite runs on every pull request (ci.yml).
       - name: Test
-        run: ctest --test-dir src/build --output-on-failure --timeout 300 -E 'LibraryAotTest.LinksExecutableAgainstDylClassLibrary'
+        run: ctest --test-dir src/build --output-on-failure --timeout 300 -E 'AotTest\.'
 
       - name: Package
         run: |

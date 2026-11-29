@@ -1,0 +1,135 @@
+// @auto-test
+// @allow-net
+// Socket and TcpClient setTimeouts: a receive that would wait forever fails
+// instead, and a hung-up peer makes a send fail without ending the process.
+
+import { TcpListener, TcpClient_Connect } from "@std/net";
+import { Buffer_New } from "@std/buffers";
+
+function show(value) {
+    let kind = __runtime_value_kind(value);
+    if (kind == "string") {
+        return "\"" + value + "\"";
+    }
+    if (kind == "integer") {
+        return __int_to_string(value);
+    }
+    if (kind == "boolean") {
+        if (value) {
+            return "true";
+        }
+        return "false";
+    }
+    if (kind == "null") {
+        return "null";
+    }
+    return "<" + kind + ">";
+}
+
+function expectEq(label, actual, expected) {
+    if (actual == expected) {
+        return true;
+    }
+    return label + ": expected " + show(expected) + ", got " + show(actual);
+}
+
+// Returns [client, server] connected over loopback, or an error string.
+function connectedPair() {
+    let listener = new TcpListener("127.0.0.1", 0);
+    let err = listener.start();
+    if (err != null) {
+        return err;
+    }
+    let client = TcpClient_Connect("127.0.0.1", listener.port);
+    let server = listener.accept();
+    listener.stop();
+    if (__runtime_value_kind(server) == "string") {
+        return server;
+    }
+    return [client, server];
+}
+
+function test_receive_times_out_instead_of_blocking() {
+    let pair = connectedPair();
+    if (__runtime_value_kind(pair) == "string") {
+        return pair;
+    }
+    let server = pair[1];
+    let err = server.setTimeouts(80, 0);
+    if (err != null) {
+        return "setTimeouts failed: " + show(err);
+    }
+    let started = __clock_gettime();
+    let got = server.receive(Buffer_New(8), 0, 8);
+    let waited = __clock_gettime() - started;
+    pair[0].close();
+    server.close();
+    if (__runtime_value_kind(got) != "string") {
+        return "expected an error result, got " + show(got);
+    }
+    if (waited < 0.05 || waited > 3.0) {
+        return "waited an unexpected time";
+    }
+    return true;
+}
+
+function test_send_to_a_peer_that_went_away_returns_an_error() {
+    let pair = connectedPair();
+    if (__runtime_value_kind(pair) == "string") {
+        return pair;
+    }
+    pair[0].close();
+    let server = pair[1];
+    let buf = Buffer_New(4096);
+    let failed = false;
+    let i = 0;
+    // The first sends may be accepted by the kernel; the reset makes a later one fail.
+    while (i < 50 && !failed) {
+        if (__runtime_value_kind(server.send(buf, 0, 4096)) == "string") {
+            failed = true;
+        }
+        i = i + 1;
+    }
+    server.close();
+    return expectEq("send eventually failed", failed, true);
+}
+
+function test_timeouts_are_validated() {
+    let pair = connectedPair();
+    if (__runtime_value_kind(pair) == "string") {
+        return pair;
+    }
+    let server = pair[1];
+    let checks = [
+        ["negative receive", __runtime_value_kind(server.setTimeouts(0 - 1, 0)), "string"],
+        ["negative send", __runtime_value_kind(server.setTimeouts(0, 0 - 1)), "string"],
+        ["not a number", __runtime_value_kind(server.setTimeouts("1", 0)), "string"],
+        ["null", __runtime_value_kind(server.setTimeouts(null, null)), "string"],
+        ["valid", server.setTimeouts(1000, 1000), null],
+        ["zero clears", server.setTimeouts(0, 0), null]
+    ];
+    pair[0].close();
+    server.close();
+    let i = 0;
+    while (i < __runtime_array_length(checks)) {
+        let outcome = expectEq(checks[i][0], checks[i][1], checks[i][2]);
+        if (outcome != true) {
+            return outcome;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+function test_closed_client_reports_errors() {
+    let pair = connectedPair();
+    if (__runtime_value_kind(pair) == "string") {
+        return pair;
+    }
+    let client = pair[0];
+    let server = pair[1];
+    client.close();
+    server.close();
+    let result = client.setTimeouts(10, 10);
+    return expectEq("closed client", __runtime_value_kind(result), "string");
+}

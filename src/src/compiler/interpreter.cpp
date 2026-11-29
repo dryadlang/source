@@ -64,7 +64,7 @@ void Interpreter::setup_intrinsic_functions() {
         "syscall.accept", "syscall.send", "syscall.recv", "syscall.shutdown",
         "syscall.send_buffer", "syscall.recv_buffer", "syscall.sendto_buffer",
         "syscall.recvfrom_buffer", "syscall.resolve_host", "syscall.getsockname",
-        "syscall.set_reuseaddr", "syscall.get_errno",
+        "syscall.set_reuseaddr", "syscall.set_socket_timeout", "syscall.get_errno",
         "syscall.tls_client_handshake", "syscall.tls_send_buffer", "syscall.tls_recv_buffer",
         "syscall.tls_close", "syscall.tls_available",
         "syscall.mkdir", "syscall.rmdir", "syscall.lseek", "syscall.rename",

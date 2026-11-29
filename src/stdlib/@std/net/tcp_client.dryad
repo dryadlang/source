@@ -58,6 +58,17 @@ class TcpClient implements IResource {
         return this._socket.receive(buffer, offset, count);
     }
 
+    // See Socket.setTimeouts.
+    setTimeouts(receiveMs, sendMs) {
+        if (this._lastError != null) {
+            return this._lastError;
+        }
+        if (this._socket == null) {
+            return SocketException("Client is not connected");
+        }
+        return this._socket.setTimeouts(receiveMs, sendMs);
+    }
+
     close() {
         if (this._socket != null) {
             this._socket.close();

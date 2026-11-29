@@ -275,6 +275,24 @@ class Socket implements IResource {
         return nbytes;
     }
 
+    // Makes a receive or send that waits longer than the given milliseconds fail
+    // (with an error result) instead of blocking forever. 0 means no limit.
+    // Servers use it so one idle or slow peer cannot hold them.
+    setTimeouts(receiveMs, sendMs) {
+        let err = _Socket_ensureOpen(this);
+        if (err != null) {
+            return err;
+        }
+        if (__runtime_value_kind(receiveMs) != "integer" || receiveMs < 0
+            || __runtime_value_kind(sendMs) != "integer" || sendMs < 0) {
+            return ArgumentOutOfRangeException("Timeouts must be non-negative integers (milliseconds)");
+        }
+        if (__set_socket_timeout(this._fd, receiveMs, sendMs) < 0) {
+            return _Net_socketError("set timeouts");
+        }
+        return null;
+    }
+
     shutdown(how) {
         let err = _Socket_ensureOpen(this);
         if (err != null) {

@@ -6,6 +6,9 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <unistd.h>
+#include <cerrno>
+#include <chrono>
+#include <csignal>
 #include <cstring>
 #include <thread>
 #include <atomic>
@@ -118,4 +121,108 @@ TEST_F(NetworkIntrinsicsTest, TcpLoopbackSendRecvBuffer) {
     close_fd(client_fd);
     server.join();
     close_fd(server_fd);
+}
+
+namespace {
+
+// A connected pair of local sockets: what a server and a client are to each
+// other, without ports.
+struct SocketPair {
+    int fds[2] = {-1, -1};
+    SocketPair() { EXPECT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0); }
+    ~SocketPair() {
+        close_fd(fds[0]);
+        close_fd(fds[1]);
+    }
+};
+
+}  // namespace
+
+// A client that hangs up must cost the server one failed send, not its life:
+// the default SIGPIPE disposition would end the whole process.
+TEST_F(NetworkIntrinsicsTest, SendingToAPeerThatWentAwayFailsInsteadOfKillingTheProcess) {
+    std::signal(SIGPIPE, SIG_DFL);
+    SocketPair pair;
+    close_fd(pair.fds[1]);
+    pair.fds[1] = -1;
+
+    int64_t handle = as_int(MemoryManager::alloc_bytes(8));
+    ASSERT_GE(handle, 0);
+    EXPECT_EQ(as_int(call("syscall.send_buffer", {iv(pair.fds[0]), iv(handle), iv(0), iv(8)})), -1);
+    MemoryManager::free_bytes(handle);
+}
+
+TEST_F(NetworkIntrinsicsTest, AHandlerInstalledByTheEmbedderIsLeftAlone) {
+    struct sigaction mine {};
+    mine.sa_handler = [](int) {};
+    ::sigaction(SIGPIPE, &mine, nullptr);
+
+    call("syscall.socket", {iv(AF_INET), iv(SOCK_STREAM), iv(0)});
+
+    struct sigaction now {};
+    ::sigaction(SIGPIPE, nullptr, &now);
+    EXPECT_NE(now.sa_handler, SIG_IGN);
+    EXPECT_NE(now.sa_handler, SIG_DFL);
+    std::signal(SIGPIPE, SIG_IGN);
+}
+
+TEST_F(NetworkIntrinsicsTest, ReceiveTimeoutEndsAReadThatWouldBlockForever) {
+    SocketPair pair;
+    ASSERT_EQ(as_int(call("syscall.set_socket_timeout", {iv(pair.fds[0]), iv(80), iv(0)})), 0);
+
+    int64_t handle = as_int(MemoryManager::alloc_bytes(8));
+    ASSERT_GE(handle, 0);
+    auto started = std::chrono::steady_clock::now();
+    EXPECT_EQ(as_int(call("syscall.recv_buffer", {iv(pair.fds[0]), iv(handle), iv(0), iv(8)})), -1);
+    auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started);
+    MemoryManager::free_bytes(handle);
+
+    EXPECT_GE(waited.count(), 60);
+    EXPECT_LT(waited.count(), 3000);
+}
+
+TEST_F(NetworkIntrinsicsTest, TimeoutZeroMeansWaitAsLongAsItTakes) {
+    SocketPair pair;
+    ASSERT_EQ(as_int(call("syscall.set_socket_timeout", {iv(pair.fds[0]), iv(40), iv(40)})), 0);
+    ASSERT_EQ(as_int(call("syscall.set_socket_timeout", {iv(pair.fds[0]), iv(0), iv(0)})), 0);
+
+    // Data that is already there is read, and nothing times out.
+    ASSERT_EQ(::send(pair.fds[1], "x", 1, 0), 1);
+    int64_t handle = as_int(MemoryManager::alloc_bytes(8));
+    ASSERT_GE(handle, 0);
+    EXPECT_EQ(as_int(call("syscall.recv_buffer", {iv(pair.fds[0]), iv(handle), iv(0), iv(8)})), 1);
+    MemoryManager::free_bytes(handle);
+}
+
+TEST_F(NetworkIntrinsicsTest, SendTimeoutEndsAWriteToAPeerThatNeverReads) {
+    SocketPair pair;
+    int small = 4096;
+    ::setsockopt(pair.fds[0], SOL_SOCKET, SO_SNDBUF, &small, sizeof(small));
+    ASSERT_EQ(as_int(call("syscall.set_socket_timeout", {iv(pair.fds[0]), iv(0), iv(80)})), 0);
+
+    const int64_t size = 8 * 1024 * 1024;
+    int64_t handle = as_int(MemoryManager::alloc_bytes(size));
+    ASSERT_GE(handle, 0);
+    auto started = std::chrono::steady_clock::now();
+    EXPECT_EQ(as_int(call("syscall.send_buffer", {iv(pair.fds[0]), iv(handle), iv(0), iv(size)})), -1);
+    auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started);
+    MemoryManager::free_bytes(handle);
+
+    EXPECT_LT(waited.count(), 3000);
+}
+
+TEST_F(NetworkIntrinsicsTest, TimeoutArgumentsAreValidated) {
+    SocketPair pair;
+    EXPECT_THROW(call("syscall.set_socket_timeout", {iv(pair.fds[0]), iv(-1), iv(0)}), DryadException);
+    EXPECT_THROW(call("syscall.set_socket_timeout", {iv(pair.fds[0]), iv(0), iv(-1)}), DryadException);
+    EXPECT_THROW(call("syscall.set_socket_timeout", {iv(pair.fds[0]), Value(std::string("1")), iv(0)}), DryadException);
+    EXPECT_THROW(call("syscall.set_socket_timeout", {iv(pair.fds[0])}), DryadException);
+    // A descriptor that is not open is an error result, like setsockopt.
+    EXPECT_EQ(as_int(call("syscall.set_socket_timeout", {iv(99999), iv(10), iv(10)})), -1);
+}
+
+TEST_F(NetworkIntrinsicsTest, TimeoutNeedsNetworkAccess) {
+    IntrinsicsRegistry::instance().set_network_allowed(false);
+    EXPECT_THROW(call("syscall.set_socket_timeout", {iv(0), iv(10), iv(10)}), DryadException);
+    IntrinsicsRegistry::instance().set_network_allowed(true);
 }

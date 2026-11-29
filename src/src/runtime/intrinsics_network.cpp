@@ -238,6 +238,39 @@ void IntrinsicsRegistry::register_network_intrinsics() {
         return Value(static_cast<int64_t>(result));
     });
 
+    // set_socket_timeout(fd, receiveMs, sendMs) -> 0, or -1 on error. A read or
+    // write that waits longer than its timeout fails (get_errno reports EAGAIN)
+    // instead of blocking forever, so one idle or slow peer cannot hold a
+    // single-threaded server. 0 means no timeout.
+    register_intrinsic("syscall.set_socket_timeout", [](const std::vector<Value>& args) -> Value {
+        require_network();
+        if (args.size() < 3 || !args[0].is_integer() || !args[1].is_integer() || !args[2].is_integer() ||
+            args[1].as_integer() < 0 || args[2].as_integer() < 0) {
+            throw DryadException("syscall.set_socket_timeout requires (fd, receiveMs, sendMs) with non-negative times");
+        }
+
+        const int fd = static_cast<int>(args[0].as_integer());
+        const int64_t limits[2] = {args[1].as_integer(), args[2].as_integer()};
+        const int options[2] = {SO_RCVTIMEO, SO_SNDTIMEO};
+        for (int i = 0; i < 2; ++i) {
+#ifdef _WIN32
+            DWORD value = static_cast<DWORD>(limits[i]);
+            const char* data = reinterpret_cast<const char*>(&value);
+            const int size = sizeof(value);
+#else
+            struct timeval value {};
+            value.tv_sec = static_cast<time_t>(limits[i] / 1000);
+            value.tv_usec = static_cast<suseconds_t>((limits[i] % 1000) * 1000);
+            const void* data = &value;
+            const socklen_t size = sizeof(value);
+#endif
+            if (::setsockopt(fd, SOL_SOCKET, options[i], data, size) != 0) {
+                return Value(static_cast<int64_t>(-1));
+            }
+        }
+        return Value(static_cast<int64_t>(0));
+    });
+
     register_intrinsic("syscall.get_errno", [](const std::vector<Value>& args) -> Value {
         (void)args;
         return Value(static_cast<int64_t>(errno));

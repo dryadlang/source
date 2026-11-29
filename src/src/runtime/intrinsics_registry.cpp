@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
+#include <csignal>
 #include <ctime>
 #include <fcntl.h>
 #include <string>
@@ -137,6 +138,15 @@ void IntrinsicsRegistry::require_network_access() const {
         throw DryadException(
             "Network access denied. Pass --allow-net to dryad or set DRYAD_ALLOW_NET=1");
     }
+#ifndef _WIN32
+    // A peer that hangs up must make a send fail with EPIPE, not end the whole
+    // process with SIGPIPE: that would let any client stop a server. Only the
+    // default disposition is replaced, so a handler the embedder installed stays.
+    struct sigaction current {};
+    if (::sigaction(SIGPIPE, nullptr, &current) == 0 && current.sa_handler == SIG_DFL) {
+        ::signal(SIGPIPE, SIG_IGN);
+    }
+#endif
 }
 
 void IntrinsicsRegistry::register_file_io_intrinsics() {

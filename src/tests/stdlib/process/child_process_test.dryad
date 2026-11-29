@@ -123,16 +123,22 @@ function test_options() {
     // Platforms without posix_spawn_file_actions_addchdir_np (macOS before 26)
     // refuse the option with this message instead of ignoring it.
     let unsupported = "Setting the working directory of a child process is not supported on this platform";
-    let cwd_works = pwd[1] == unsupported;
+    let cwd_state = "ok";
     if (pwd[1] == null) {
-        cwd_works = pwd[0].stdout == "/\n";
+        if (pwd[0].stdout != "/\n") {
+            cwd_state = "stdout was " + show(pwd[0].stdout);
+        }
+    } else {
+        if (pwd[1] != unsupported) {
+            cwd_state = "error was " + show(pwd[1]);
+        }
     }
     let quiet = new ProcessOptions();
     quiet.stdout = "null";
     let discarded = Process_Run(["echo", "hidden"], null, quiet);
     return all([
         ["environment replaced", r[0].stdout, "ONLY_VAR=olá\n"],
-        ["working directory", cwd_works, true],
+        ["working directory", cwd_state, "ok"],
         ["stdout not piped is null", discarded[0].stdout, null],
         ["stderr still piped", discarded[0].stderr, ""]
     ]);

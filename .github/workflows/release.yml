@@ -67,7 +67,7 @@ jobs:
           - { target: x86_64-linux, os: ubuntu-22.04 }
           - { target: aarch64-linux, os: ubuntu-22.04-arm }
           - { target: x86_64-macos, os: macos-15-intel }
-          - { target: aarch64-macos, os: macos-14 }
+          - { target: aarch64-macos, os: macos-15 }
     steps:
       - uses: actions/checkout@v4
         with:

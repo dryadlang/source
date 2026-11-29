@@ -7,6 +7,10 @@
 #include <unordered_set>
 #include <vector>
 
+// ClassInstance holds Values by value, so Value must be complete here; GCC 11
+// rejects the instantiation otherwise.
+#include "dryad/runtime/value.h"
+
 namespace dryad {
 
 class Value;

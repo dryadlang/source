@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <sstream>
 
 namespace dryad {
@@ -157,6 +158,24 @@ std::string ModuleLoader::resolve_specifier(const std::string& specifier) const 
     return resolve_module_path(specifier);
 }
 
+// The first library root (dryad_modules, DRYAD_LIBRARY_PATH) that has `specifier`
+// as a file, a package directory with its barrel, or a path with an extension.
+std::optional<std::string> ModuleLoader::find_in_library_paths(const std::string& specifier) const {
+    for (const auto& root : library_paths_) {
+        std::string candidate;
+        candidate.reserve(root.size() + 1 + specifier.size());
+        candidate.append(root).append("/").append(specifier);
+        const bool found = has_source_extension(candidate)
+                               ? file_exists(candidate)
+                               : file_exists(candidate + ".dyd") || file_exists(candidate + ".dryad") ||
+                                     !package_barrel(candidate).empty();
+        if (found) {
+            return resolve_with_extensions(candidate);
+        }
+    }
+    return std::nullopt;
+}
+
 std::string ModuleLoader::resolve_module_path(const std::string& specifier) const {
     if (specifier.empty()) {
         throw DryadException("Module specifier cannot be empty");
@@ -166,27 +185,25 @@ std::string ModuleLoader::resolve_module_path(const std::string& specifier) cons
         return resolve_with_extensions(stdlib_root_ + "/" + specifier);
     }
 
+    // A scoped name (@vendor/pkg) is a package: installed libraries only.
     if (specifier.rfind('@', 0) == 0) {
-        for (const auto& root : library_paths_) {
-            std::string candidate;
-            candidate.reserve(root.size() + 1 + specifier.size());
-            candidate.append(root).append("/").append(specifier);
-            if (has_source_extension(candidate)) {
-                if (file_exists(candidate)) {
-                    return candidate;
-                }
-            } else if (file_exists(candidate + ".dyd") || file_exists(candidate + ".dryad") ||
-                       !package_barrel(candidate).empty()) {
-                return resolve_with_extensions(candidate);
-            }
+        if (auto installed = find_in_library_paths(specifier)) {
+            return *installed;
         }
-    }
-
-    if (has_source_extension(specifier)) {
         return resolve_with_extensions(specifier);
     }
 
-    return resolve_with_extensions(specifier);
+    // Any other name is a file of the project first, and otherwise a package
+    // installed without a scope (Oak allows both). The project wins, so
+    // installing a package can never change what an existing import means.
+    try {
+        return resolve_with_extensions(specifier);
+    } catch (const DryadException&) {
+        if (auto installed = find_in_library_paths(specifier)) {
+            return *installed;
+        }
+        throw;
+    }
 }
 
 std::string ModuleLoader::resolve_library_path(const std::string& specifier) const {

@@ -4,6 +4,7 @@
 #include "dryad/compiler/ast.h"
 #include "dryad/runtime/library_module.h"
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -49,6 +50,7 @@ private:
     std::string resolve_cache_key(const std::string& specifier) const;
     std::string module_cache_key(const std::string& specifier, const std::string& resolved_path) const;
     std::string resolve_module_path(const std::string& specifier) const;
+    std::optional<std::string> find_in_library_paths(const std::string& specifier) const;
     std::string resolve_library_path(const std::string& specifier) const;
     static std::string read_file(const std::string& path);
     static void validate_import(const std::string& module_path,

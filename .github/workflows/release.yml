@@ -10,6 +10,10 @@ name: Release
 on:
   push:
     tags: ["v[0-9]+.[0-9]+.[0-9]+*"]
+  # A change to this file builds every platform (nothing is published), so a
+  # broken release pipeline is found in the pull request, not on release day.
+  pull_request:
+    paths: [".github/workflows/release.yml"]
   workflow_dispatch:
     inputs:
       tag:
@@ -33,9 +37,13 @@ jobs:
           ref: ${{ github.event.inputs.tag || github.ref }}
       - id: tag
         run: |
-          tag="${{ github.event.inputs.tag || github.ref_name }}"
-          version="${tag#v}"
           declared=$(sed -n 's/^project(Dryad VERSION \([0-9.]*\).*/\1/p' src/CMakeLists.txt)
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            tag="v$declared-pr"
+          else
+            tag="${{ github.event.inputs.tag || github.ref_name }}"
+          fi
+          version="${tag#v}"
           core="${version%%-*}"
           if [ "$core" != "$declared" ]; then
             echo "::error::tag $tag does not match project(Dryad VERSION $declared) in src/CMakeLists.txt"
@@ -63,7 +71,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.version.outputs.tag }}
+          ref: ${{ github.event_name == 'pull_request' && github.sha || needs.version.outputs.tag }}
           submodules: recursive
 
       - name: Toolchain (Linux)
@@ -120,6 +128,7 @@ jobs:
 
   publish:
     name: Publish the release
+    if: github.event_name != 'pull_request'
     needs: [version, build]
     runs-on: ubuntu-latest
     permissions:

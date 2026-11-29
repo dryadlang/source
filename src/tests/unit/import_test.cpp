@@ -136,6 +136,104 @@ INSTANTIATE_TEST_SUITE_P(BothTiers, SideEffectImportTest,
                                                                           : std::string("Interpreter");
                          });
 
+namespace {
+
+// A project as `oak install` leaves it: dryad_modules/<name>/<last segment>.dyd,
+// scoped (@acme/math) or not (geom), plus the file Oak keeps its state in.
+class OakLayoutTest : public ::testing::TestWithParam<ExecutionMode> {
+protected:
+    void SetUp() override {
+        namespace fs = std::filesystem;
+        project_ = fs::temp_directory_path() / ("dryad_oak_" + std::to_string(::getpid()));
+        modules_ = project_ / "dryad_modules";
+        fs::create_directories(modules_ / "@acme" / "math");
+        fs::create_directories(modules_ / "geom");
+        std::ofstream(modules_ / ".oak-state.toml") << "version = 1\n";
+        std::ofstream(modules_ / "@acme" / "math" / "math.dyd")
+            << "export function Math_Double(x) { return x * 2; }\n";
+        // An unscoped package that depends on a scoped one, by name.
+        std::ofstream(modules_ / "geom" / "geom.dyd")
+            << "import { Math_Double } from \"@acme/math\";\n"
+               "export function Geom_Perimeter(side) { return Math_Double(side) * 2; }\n";
+        // An unscoped package that depends on another unscoped one.
+        fs::create_directories(modules_ / "shapes");
+        std::ofstream(modules_ / "shapes" / "shapes.dyd")
+            << "import { Geom_Perimeter } from \"geom\";\n"
+               "export function Shapes_Square(side) { return Geom_Perimeter(side); }\n";
+        previous_cwd_ = fs::current_path();
+        fs::current_path(project_);
+    }
+
+    void TearDown() override {
+        std::filesystem::current_path(previous_cwd_);
+        std::filesystem::remove_all(project_);
+    }
+
+    std::string run(const std::string& source) {
+        Lexer lexer(source);
+        Parser parser(lexer.tokenize());
+        auto program = parser.parse();
+        if (parser.has_error()) {
+            return "parse error\n";
+        }
+        Interpreter interpreter;
+        interpreter.set_stdlib_root(DRYAD_STDLIB_DIR);
+        interpreter.set_library_paths({"dryad_modules"});
+        if (GetParam() == ExecutionMode::Bytecode) {
+            interpreter.set_default_execution_mode(ExecutionMode::Bytecode);
+        }
+        testing::internal::CaptureStdout();
+        try {
+            interpreter.execute(program.get());
+        } catch (const std::exception& ex) {
+            return testing::internal::GetCapturedStdout() + "error: " + ex.what() + "\n";
+        }
+        return testing::internal::GetCapturedStdout();
+    }
+
+    std::filesystem::path project_;
+    std::filesystem::path modules_;
+    std::filesystem::path previous_cwd_;
+};
+
+} // namespace
+
+TEST_P(OakLayoutTest, ImportsAScopedPackageByName) {
+    EXPECT_EQ(run("import { Math_Double } from \"@acme/math\"; print(Math_Double(21));"), "42\n");
+}
+
+TEST_P(OakLayoutTest, ImportsAnUnscopedPackageByName) {
+    EXPECT_EQ(run("import { Geom_Perimeter } from \"geom\"; print(Geom_Perimeter(3));"), "12\n");
+}
+
+TEST_P(OakLayoutTest, PackagesImportTheirDependenciesByName) {
+    EXPECT_EQ(run("import { Shapes_Square } from \"shapes\"; print(Shapes_Square(5));"), "20\n");
+}
+
+TEST_P(OakLayoutTest, AFileInTheProjectWinsOverAnInstalledPackageOfTheSameName) {
+    std::ofstream(project_ / "geom.dyd") << "export function Geom_Perimeter(side) { return -1; }\n";
+    EXPECT_EQ(run("import { Geom_Perimeter } from \"geom\"; print(Geom_Perimeter(3));"), "-1\n");
+}
+
+TEST_P(OakLayoutTest, AMissingNameIsStillAnErrorThatNamesIt) {
+    const std::string out = run("import { X } from \"nope\";");
+    EXPECT_NE(out.find("error: "), std::string::npos) << out;
+    EXPECT_NE(out.find("nope"), std::string::npos) << out;
+}
+
+TEST_P(OakLayoutTest, WithoutADryadModulesDirectoryAnUnscopedNameIsNotFound) {
+    std::filesystem::remove_all(modules_);
+    const std::string out = run("import { Geom_Perimeter } from \"geom\";");
+    EXPECT_NE(out.find("error: "), std::string::npos) << out;
+}
+
+INSTANTIATE_TEST_SUITE_P(BothTiers, OakLayoutTest,
+                         ::testing::Values(ExecutionMode::Interpreter, ExecutionMode::Bytecode),
+                         [](const ::testing::TestParamInfo<ExecutionMode>& info) {
+                             return info.param == ExecutionMode::Bytecode ? std::string("Bytecode")
+                                                                          : std::string("Interpreter");
+                         });
+
 TEST(ImportTest, LoadsStdlibModule) {
     std::string code = R"(
         import { MemoryBackend, VFS, VFS_writeFile, VFS_readFile } from "@std/io/vfs";

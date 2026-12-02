@@ -1,0 +1,897 @@
+// @auto-test
+// HTTP server request parsing, limits and response serialization, driven by a
+// fake connection (no sockets): every limit is tested exactly at its boundary
+// and one past it, malformed input comes back as a value, and no read can go
+// past what the limits allow.
+
+import {
+    HttpServer, HttpLimits, HttpLimits_Default, HttpLimits_Validate, HttpLimits_HeadCapacity,
+    HttpLimits_DefaultMaxRequestLineLength, HttpLimits_DefaultMaxHeaderCount,
+    HttpLimits_DefaultMaxHeaderBytes, HttpLimits_DefaultMaxHeaderValueLength,
+    HttpLimits_DefaultMaxBodyBytes, HttpLimits_DefaultTimeoutMs, HttpLimits_DefaultRequestTimeoutMs,
+    HttpServerRequest, HttpRequestError, HttpServerRequest_Read,
+    HttpResponse, HttpHeaders, HttpStatus_ReasonPhrase,
+    HttpServerResponse_Create, HttpServerResponse_Text, HttpServerResponse_Validate,
+    HttpServerResponse_Serialize
+} from "@std/net";
+import {
+    Buffer_FromString, Buffer_Slice, Buffer_CopyTo, Buffer_Dispose
+} from "@std/buffers";
+
+function show(value) {
+    let kind = __runtime_value_kind(value);
+    if (kind == "string") {
+        return "\"" + value + "\"";
+    }
+    if (kind == "integer") {
+        return __int_to_string(value);
+    }
+    if (kind == "boolean") {
+        if (value) {
+            return "true";
+        }
+        return "false";
+    }
+    if (kind == "null") {
+        return "null";
+    }
+    return "<" + kind + ">";
+}
+
+function expectEq(label, actual, expected) {
+    if (actual == expected) {
+        return true;
+    }
+    return label + ": expected " + show(expected) + ", got " + show(actual);
+}
+
+// Runs [label, actual, expected] checks, returning true or the first failure.
+function all(checks) {
+    let i = 0;
+    while (i < __runtime_array_length(checks)) {
+        let outcome = expectEq(checks[i][0], checks[i][1], checks[i][2]);
+        if (outcome != true) {
+            return outcome;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+function repeat(text, count) {
+    let out = "";
+    let piece = text;
+    let k = count;
+    while (k > 0) {
+        if (k % 2 == 1) {
+            out = out + piece;
+        }
+        piece = piece + piece;
+        k = k / 2;
+    }
+    return out;
+}
+
+// A string holding one byte of any value (strings cannot be written with \0).
+function byteString(code) {
+    let handle = __alloc_bytes(1);
+    __buffer_set(handle, 0, code);
+    let text = __bytes_to_string(handle, 0, 1);
+    __free_bytes(handle);
+    return text;
+}
+
+// A connection that hands out `chunks` one read at a time (a chunk larger than
+// the read is split). A null chunk is a failed read (timeout); running out of
+// chunks is the peer closing. Counts what it handed out.
+class FakeClient {
+    constructor(chunks) {
+        this.chunks = chunks;
+        this.index = 0;
+        this.position = 0;
+        this.consumed = 0;
+        this.sent = "";
+    }
+
+    receive(buffer, offset, count) {
+        if (this.index >= __runtime_array_length(this.chunks)) {
+            return 0;
+        }
+        let chunk = this.chunks[this.index];
+        if (chunk == null) {
+            this.index = this.index + 1;
+            return "receive timed out";
+        }
+        let length = __string_length(chunk);
+        let take = length - this.position;
+        if (take > count) {
+            take = count;
+        }
+        let source = Buffer_FromString(chunk);
+        let view = Buffer_Slice(source, this.position, this.position + take);
+        Buffer_CopyTo(view, buffer, offset, take);
+        Buffer_Dispose(view);
+        Buffer_Dispose(source);
+        this.position = this.position + take;
+        if (this.position >= length) {
+            this.index = this.index + 1;
+            this.position = 0;
+        }
+        this.consumed = this.consumed + take;
+        return take;
+    }
+
+    send(buffer, offset, count) {
+        return count;
+    }
+}
+
+// A peer that never stops sending 'a'. Gives up (EOF) after `cap` bytes so a
+// reader without a bound fails the test instead of hanging it.
+class FloodClient {
+    constructor(prefix, cap) {
+        this.prefix = prefix;
+        this.cap = cap;
+        this.consumed = 0;
+        this.sentPrefix = false;
+        this.fill = Buffer_FromString(repeat("a", 4096));
+    }
+
+    receive(buffer, offset, count) {
+        if (this.consumed >= this.cap) {
+            return 0;
+        }
+        let take = count;
+        if (!this.sentPrefix) {
+            this.sentPrefix = true;
+            let head = Buffer_FromString(this.prefix);
+            let n = __string_length(this.prefix);
+            if (n > count) {
+                n = count;
+            }
+            let view = Buffer_Slice(head, 0, n);
+            Buffer_CopyTo(view, buffer, offset, n);
+            this.consumed = this.consumed + n;
+            return n;
+        }
+        if (take > 4096) {
+            take = 4096;
+        }
+        let view = Buffer_Slice(this.fill, 0, take);
+        Buffer_CopyTo(view, buffer, offset, take);
+        this.consumed = this.consumed + take;
+        return take;
+    }
+
+    send(buffer, offset, count) {
+        return count;
+    }
+}
+
+// Small limits make the boundaries cheap to hit: line 40, 3 headers, 30
+// header bytes, 20-byte values, 10-byte bodies.
+function smallLimits() {
+    let limits = new HttpLimits();
+    limits.maxRequestLineLength = 40;
+    limits.maxHeaderCount = 3;
+    limits.maxHeaderBytes = 30;
+    limits.maxHeaderValueLength = 20;
+    limits.maxBodyBytes = 10;
+    return limits;
+}
+
+function parse(raw, limits = null) {
+    if (limits == null) {
+        limits = HttpLimits_Default();
+    }
+    return HttpServerRequest_Read(new FakeClient([raw]), limits);
+}
+
+// "ok" for a parsed request, the status for a rejection, "nothing" for null.
+function outcome(result) {
+    if (result == null) {
+        return "nothing";
+    }
+    if (result instanceof HttpRequestError) {
+        return result.status;
+    }
+    if (result instanceof HttpServerRequest) {
+        return "ok";
+    }
+    return "unexpected " + show(result);
+}
+
+function expectOutcome(label, raw, expected, limits = null) {
+    return expectEq(label, outcome(parse(raw, limits)), expected);
+}
+
+// ---------------------------------------------------------------- defaults
+
+function test_default_limits_are_the_documented_numbers() {
+    let limits = HttpLimits_Default();
+    return all([
+        ["request line", limits.maxRequestLineLength, 8192],
+        ["header count", limits.maxHeaderCount, 100],
+        ["header bytes", limits.maxHeaderBytes, 32768],
+        ["header value", limits.maxHeaderValueLength, 8192],
+        ["body", limits.maxBodyBytes, 4194304],
+        ["timeout", limits.timeoutMs, 5000],
+        ["request timeout", limits.requestTimeoutMs, 30000],
+        ["constants match fields", HttpLimits_DefaultMaxRequestLineLength, limits.maxRequestLineLength],
+        ["constants match fields 2", HttpLimits_DefaultMaxHeaderCount, limits.maxHeaderCount],
+        ["constants match fields 3", HttpLimits_DefaultMaxHeaderBytes, limits.maxHeaderBytes],
+        ["constants match fields 4", HttpLimits_DefaultMaxHeaderValueLength, limits.maxHeaderValueLength],
+        ["constants match fields 5", HttpLimits_DefaultMaxBodyBytes, limits.maxBodyBytes],
+        ["constants match fields 6", HttpLimits_DefaultTimeoutMs, limits.timeoutMs],
+        ["constants match fields 7", HttpLimits_DefaultRequestTimeoutMs, limits.requestTimeoutMs],
+        ["defaults validate", HttpLimits_Validate(limits), null]
+    ]);
+}
+
+function test_default_limits_are_applied_by_the_parser() {
+    // A request line of exactly the default size passes, one byte more does not.
+    let target = "/" + repeat("a", 8192 - 13 - 1);
+    let atLimit = "GET " + target + " HTTP/1.1\r\nHost: h\r\n\r\n";
+    let over = "GET " + target + "a HTTP/1.1\r\nHost: h\r\n\r\n";
+    return all([
+        ["at default", outcome(parse(atLimit)), "ok"],
+        ["over default", outcome(parse(over)), 414]
+    ]);
+}
+
+// Sets the named limit field (instances are not plain objects, so no
+// dynamic field access).
+function setLimit(limits, name, value) {
+    if (name == "maxRequestLineLength") { limits.maxRequestLineLength = value; }
+    if (name == "maxHeaderCount") { limits.maxHeaderCount = value; }
+    if (name == "maxHeaderBytes") { limits.maxHeaderBytes = value; }
+    if (name == "maxHeaderValueLength") { limits.maxHeaderValueLength = value; }
+    if (name == "maxBodyBytes") { limits.maxBodyBytes = value; }
+    if (name == "timeoutMs") { limits.timeoutMs = value; }
+    if (name == "requestTimeoutMs") { limits.requestTimeoutMs = value; }
+    return limits;
+}
+
+function limitError(name, value) {
+    return __runtime_value_kind(HttpLimits_Validate(setLimit(HttpLimits_Default(), name, value)));
+}
+
+function test_limits_validation_rejects_bad_values() {
+    let checks = [];
+    let fields = ["maxRequestLineLength", "maxHeaderCount", "maxHeaderBytes", "maxHeaderValueLength",
+                  "maxBodyBytes", "timeoutMs", "requestTimeoutMs"];
+    let i = 0;
+    while (i < __runtime_array_length(fields)) {
+        __runtime_array_push(checks, [fields[i] + " negative", limitError(fields[i], 0 - 1), "string"]);
+        __runtime_array_push(checks, [fields[i] + " text", limitError(fields[i], "8"), "string"]);
+        __runtime_array_push(checks, [fields[i] + " null", limitError(fields[i], null), "string"]);
+        i = i + 1;
+    }
+    // A zero timeout would mean "wait forever"; a zero request line cannot hold a request.
+    __runtime_array_push(checks, ["zero timeout", limitError("timeoutMs", 0), "string"]);
+    __runtime_array_push(checks, ["zero request timeout", limitError("requestTimeoutMs", 0), "string"]);
+    __runtime_array_push(checks, ["zero request line", limitError("maxRequestLineLength", 0), "string"]);
+    __runtime_array_push(checks, ["zero body is a valid limit", limitError("maxBodyBytes", 0), "null"]);
+    __runtime_array_push(checks, ["zero headers is a valid limit", limitError("maxHeaderCount", 0), "null"]);
+    __runtime_array_push(checks, ["not an HttpLimits", __runtime_value_kind(HttpLimits_Validate("limits")), "string"]);
+    __runtime_array_push(checks, ["null", __runtime_value_kind(HttpLimits_Validate(null)), "string"]);
+    return all(checks);
+}
+
+function test_head_capacity_covers_every_allowed_head() {
+    let limits = smallLimits();
+    // 40 + CRLF + 30 header bytes + 3 * 64 + blank line
+    return expectEq("capacity", HttpLimits_HeadCapacity(limits), 40 + 2 + 30 + 3 * 64 + 2);
+}
+
+// ------------------------------------------------------------ request line
+
+function test_request_line_at_the_limit_is_accepted() {
+    // "GET " + target + " HTTP/1.1" is 13 bytes plus the target: 40 in all.
+    let line = "GET /" + repeat("a", 26) + " HTTP/1.1";
+    let r = expectEq("line length", __string_length(line), 40);
+    if (r != true) {
+        return r;
+    }
+    return expectOutcome("at limit", line + "\r\nHost: h\r\n\r\n", "ok", smallLimits());
+}
+
+function test_request_line_one_byte_over_is_rejected_414() {
+    let line = "GET /" + repeat("a", 27) + " HTTP/1.1";
+    let r = expectEq("line length", __string_length(line), 41);
+    if (r != true) {
+        return r;
+    }
+    return expectOutcome("over limit", line + "\r\nHost: h\r\n\r\n", 414, smallLimits());
+}
+
+function test_request_line_over_the_limit_is_rejected_without_a_terminator() {
+    // No CRLF ever arrives: the reader must not wait for one.
+    // The peer then goes quiet (a failed read): a reader that waited for the
+    // CRLF would answer 408, one that enforces the limit answers 414.
+    let client = new FakeClient(["GET /" + repeat("a", 60), null]);
+    return expectEq("status", outcome(HttpServerRequest_Read(client, smallLimits())), 414);
+}
+
+function test_a_flood_with_no_line_end_is_cut_off_at_the_limit() {
+    let limits = smallLimits();
+    let client = new FloodClient("GET /", 1000000);
+    let result = HttpServerRequest_Read(client, limits);
+    return all([
+        ["status", outcome(result), 414],
+        ["consumed at most one read past the limit", client.consumed <= limits.maxRequestLineLength + 4096, true]
+    ]);
+}
+
+function test_a_flood_after_a_good_line_is_cut_off_at_the_head_capacity() {
+    let limits = smallLimits();
+    let client = new FloodClient("GET / HTTP/1.1\r\nHost: h\r\nX: ", 1000000);
+    let result = HttpServerRequest_Read(client, limits);
+    return all([
+        ["status", outcome(result), 431],
+        ["consumed no more than the head capacity", client.consumed <= HttpLimits_HeadCapacity(limits), true]
+    ]);
+}
+
+// ----------------------------------------------------------------- headers
+
+function test_header_count_at_the_limit_is_accepted() {
+    let raw = "GET / HTTP/1.1\r\nHost: h\r\nA: 1\r\nB: 2\r\n\r\n";
+    return expectOutcome("three headers", raw, "ok", smallLimits());
+}
+
+function test_header_count_over_the_limit_is_rejected_431() {
+    let raw = "GET / HTTP/1.1\r\nHost: h\r\nA: 1\r\nB: 2\r\nC: 3\r\n\r\n";
+    return expectOutcome("four headers", raw, 431, smallLimits());
+}
+
+function test_header_value_at_the_limit_is_accepted() {
+    let raw = "GET / HTTP/1.1\r\nHost: h\r\nX: " + repeat("v", 20) + "\r\n\r\n";
+    let limits = smallLimits();
+    limits.maxHeaderBytes = 1000;
+    return expectOutcome("20-byte value", raw, "ok", limits);
+}
+
+function test_header_value_over_the_limit_is_rejected_431() {
+    let raw = "GET / HTTP/1.1\r\nHost: h\r\nX: " + repeat("v", 21) + "\r\n\r\n";
+    let limits = smallLimits();
+    limits.maxHeaderBytes = 1000;
+    return expectOutcome("21-byte value", raw, 431, limits);
+}
+
+function test_total_header_bytes_at_the_limit_are_accepted() {
+    // Host(4) + 6 = 10, X-A(3) + 17 = 20: exactly 30 name+value bytes.
+    let raw = "GET / HTTP/1.1\r\nHost: abcdef\r\nX-A: " + repeat("v", 17) + "\r\n\r\n";
+    return expectOutcome("30 bytes", raw, "ok", smallLimits());
+}
+
+function test_total_header_bytes_over_the_limit_are_rejected_431() {
+    let raw = "GET / HTTP/1.1\r\nHost: abcdef\r\nX-A: " + repeat("v", 18) + "\r\n\r\n";
+    return expectOutcome("31 bytes", raw, 431, smallLimits());
+}
+
+function test_header_bytes_count_names_as_well_as_values() {
+    // A 31-byte header name with an empty value.
+    let raw = "GET / HTTP/1.1\r\nHost: h\r\n" + repeat("N", 26) + ":\r\n\r\n";
+    return expectOutcome("long name", raw, 431, smallLimits());
+}
+
+function test_whitespace_around_values_is_not_counted_or_kept() {
+    let limits = smallLimits();
+    let raw = "GET / HTTP/1.1\r\nHost:   h  \r\nX:\t" + repeat("v", 20) + " \t\r\n\r\n";
+    limits.maxHeaderBytes = 1000;
+    let request = parse(raw, limits);
+    if (outcome(request) != "ok") {
+        return "expected ok, got " + show(outcome(request));
+    }
+    return all([
+        ["host", request.headers.get("Host"), "h"],
+        ["value", request.headers.get("X"), repeat("v", 20)]
+    ]);
+}
+
+function test_malformed_header_lines_are_400() {
+    let head = "GET / HTTP/1.1\r\nHost: h\r\n";
+    return all([
+        ["no colon", outcome(parse(head + "NoColonHere\r\n\r\n")), 400],
+        ["space before colon", outcome(parse(head + "X : v\r\n\r\n")), 400],
+        ["empty name", outcome(parse(head + ": v\r\n\r\n")), 400],
+        ["folded line", outcome(parse(head + "X: a\r\n b\r\n\r\n")), 400],
+        ["leading tab", outcome(parse(head + "\tX: a\r\n\r\n")), 400],
+        ["bad name byte", outcome(parse(head + "X@Y: v\r\n\r\n")), 400],
+        ["NUL in value", outcome(parse(head + "X: a" + byteString(0) + "b\r\n\r\n")), 400],
+        ["control in value", outcome(parse(head + "X: a" + byteString(1) + "b\r\n\r\n")), 400],
+        ["DEL in value", outcome(parse(head + "X: a" + byteString(127) + "b\r\n\r\n")), 400],
+        ["bare CR in value", outcome(parse(head + "X: a\rb\r\n\r\n")), 400],
+        ["CR before the blank line", outcome(parse(head + "X: a\r\r\n\r\n")), 400],
+        ["bare LF", outcome(parse("GET / HTTP/1.1\nHost: h\n\n")), 400],
+        ["bare LF in a header", outcome(parse(head + "X: a\nb: c\r\n\r\n")), 400]
+    ]);
+}
+
+function test_header_values_may_contain_tabs_and_high_bytes() {
+    let raw = "GET / HTTP/1.1\r\nHost: h\r\nX: a\tb " + byteString(200) + "\r\n\r\n";
+    return expectOutcome("tab and byte 200", raw, "ok");
+}
+
+function test_repeated_headers_are_joined_but_duplicate_host_and_length_are_not() {
+    let joined = parse("GET / HTTP/1.1\r\nHost: h\r\nAccept: a\r\nACCEPT: b\r\n\r\n");
+    if (outcome(joined) != "ok") {
+        return "expected ok, got " + show(outcome(joined));
+    }
+    return all([
+        ["joined", joined.headers.get("accept"), "a, b"],
+        ["duplicate host", outcome(parse("GET / HTTP/1.1\r\nHost: a\r\nhost: b\r\n\r\n")), 400],
+        ["duplicate length", outcome(parse("POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\nx")), 400]
+    ]);
+}
+
+// -------------------------------------------------------------------- body
+
+function test_body_at_the_limit_is_accepted() {
+    let raw = "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 10\r\n\r\n0123456789";
+    let request = parse(raw, smallLimits());
+    if (outcome(request) != "ok") {
+        return "expected ok, got " + show(outcome(request));
+    }
+    return expectEq("body", request.body, "0123456789");
+}
+
+function test_declared_length_over_the_cap_is_rejected_413_before_reading_it() {
+    // Declares 11 bytes against a cap of 10, and the peer would send a flood.
+    let limits = smallLimits();
+    let head = "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 11\r\n\r\n";
+    let client = new FloodClient(head, 1000000);
+    let result = HttpServerRequest_Read(client, limits);
+    return all([
+        ["status", outcome(result), 413],
+        ["only the head was read", client.consumed <= __string_length(head), true]
+    ]);
+}
+
+function test_declared_length_over_the_cap_is_rejected_413_with_no_body_sent() {
+    let raw = "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 11\r\n\r\n";
+    // Room for the long number in the header budget, so only the body cap applies.
+    let roomy = smallLimits();
+    roomy.maxHeaderBytes = 1000;
+    return all([
+        ["413", outcome(parse(raw, smallLimits())), 413],
+        ["16 digits", outcome(parse("POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 9999999999999999\r\n\r\n", roomy)), 413],
+        ["19 digits", outcome(parse("POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 9999999999999999999\r\n\r\n", roomy)), 413],
+        ["default cap plus one", outcome(parse("POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 4194305\r\n\r\n")), 413]
+    ]);
+}
+
+function test_invalid_content_length_is_400() {
+    let head = "POST / HTTP/1.1\r\nHost: h\r\n";
+    return all([
+        ["letters", outcome(parse(head + "Content-Length: abc\r\n\r\n")), 400],
+        ["negative", outcome(parse(head + "Content-Length: -1\r\n\r\n")), 400],
+        ["empty", outcome(parse(head + "Content-Length:\r\n\r\n")), 400],
+        ["two numbers", outcome(parse(head + "Content-Length: 1 2\r\n\r\n")), 400],
+        ["plus", outcome(parse(head + "Content-Length: +1\r\n\r\n")), 400]
+    ]);
+}
+
+function test_body_shorter_than_declared_is_400_and_a_stall_is_408() {
+    let head = "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 10\r\n\r\n";
+    return all([
+        ["closed early", outcome(HttpServerRequest_Read(new FakeClient([head + "12345"]), smallLimits())), 400],
+        ["stalled", outcome(HttpServerRequest_Read(new FakeClient([head + "12345", null]), smallLimits())), 408]
+    ]);
+}
+
+function test_body_arriving_in_pieces_is_assembled() {
+    let head = "POST /x HTTP/1.1\r\nHost: h\r\nContent-Length: 10\r\n\r\n";
+    let client = new FakeClient([head + "01", "234", "56789"]);
+    let request = HttpServerRequest_Read(client, smallLimits());
+    if (outcome(request) != "ok") {
+        return "expected ok, got " + show(outcome(request));
+    }
+    return expectEq("body", request.body, "0123456789");
+}
+
+function test_bytes_after_the_declared_body_are_ignored() {
+    let raw = "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 3\r\n\r\nabcEXTRA";
+    let request = parse(raw);
+    if (outcome(request) != "ok") {
+        return "expected ok, got " + show(outcome(request));
+    }
+    return expectEq("body", request.body, "abc");
+}
+
+function test_content_length_zero_and_missing_mean_no_body() {
+    let zero = parse("POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 0\r\n\r\n");
+    let missing = parse("POST / HTTP/1.1\r\nHost: h\r\n\r\n");
+    return all([
+        ["zero", zero.body, ""],
+        ["missing", missing.body, ""]
+    ]);
+}
+
+function test_transfer_encoding_is_not_supported() {
+    let head = "POST / HTTP/1.1\r\nHost: h\r\n";
+    return all([
+        ["chunked", outcome(parse(head + "Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n")), 501],
+        ["with a length", outcome(parse(head + "Transfer-Encoding: chunked\r\nContent-Length: 1\r\n\r\nx")), 400]
+    ]);
+}
+
+function test_expect_continue_gets_an_interim_response_before_the_body() {
+    // The fake records what is sent; the body is only "delivered" after.
+    let sent = [];
+    let client = new FakeClient(["POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 3\r\nExpect: 100-Continue\r\n\r\n", "abc"]);
+    client.send = function(buffer, offset, count) {
+        __runtime_array_push(sent, count);
+        return count;
+    };
+    let request = HttpServerRequest_Read(client, HttpLimits_Default());
+    if (outcome(request) != "ok") {
+        return "expected ok, got " + show(outcome(request));
+    }
+    return all([
+        ["interim sent once", __runtime_array_length(sent), 1],
+        ["interim is 100 Continue + blank line", sent[0], 25],
+        ["body", request.body, "abc"]
+    ]);
+}
+
+// ------------------------------------------------------------ malformed input
+
+function test_malformed_request_lines_are_400() {
+    let tail = "\r\nHost: h\r\n\r\n";
+    return all([
+        ["garbage", outcome(parse("garbage" + tail)), 400],
+        ["no version", outcome(parse("GET /" + tail)), 400],
+        ["method only", outcome(parse("GET" + tail)), 400],
+        ["four parts", outcome(parse("GET / HTTP/1.1 extra" + tail)), 400],
+        ["double space", outcome(parse("GET  / HTTP/1.1" + tail)), 400],
+        ["leading space", outcome(parse(" GET / HTTP/1.1" + tail)), 400],
+        ["trailing space", outcome(parse("GET / HTTP/1.1 " + tail)), 400],
+        ["empty line", outcome(parse("" + tail)), 400],
+        ["lowercase method", outcome(parse("get / HTTP/1.1" + tail)), 400],
+        ["bad method byte", outcome(parse("G@T / HTTP/1.1" + tail)), 400],
+        ["target without a slash", outcome(parse("GET foo HTTP/1.1" + tail)), 400],
+        ["absolute-form target", outcome(parse("GET http://h/ HTTP/1.1" + tail)), 400],
+        ["star for GET", outcome(parse("GET * HTTP/1.1" + tail)), 400],
+        ["fragment in target", outcome(parse("GET /a#b HTTP/1.1" + tail)), 400],
+        ["NUL in the line", outcome(parse("GET /a" + byteString(0) + " HTTP/1.1" + tail)), 400],
+        ["version not HTTP", outcome(parse("GET / HTTPS/1.1" + tail)), 400],
+        ["version without minor", outcome(parse("GET / HTTP/1" + tail)), 400],
+        ["version with letters", outcome(parse("GET / HTTP/x.y" + tail)), 400],
+        ["lowercase version", outcome(parse("GET / http/1.1" + tail)), 400]
+    ]);
+}
+
+function test_unsupported_http_versions_are_505() {
+    let tail = "\r\nHost: h\r\n\r\n";
+    return all([
+        ["2.0", outcome(parse("GET / HTTP/2.0" + tail)), 505],
+        ["1.2", outcome(parse("GET / HTTP/1.2" + tail)), 505],
+        ["0.9", outcome(parse("GET / HTTP/0.9" + tail)), 505],
+        ["1.0 is fine", outcome(parse("GET / HTTP/1.0" + tail)), "ok"]
+    ]);
+}
+
+function test_garbage_bytes_never_escape_as_an_error() {
+    // Whatever arrives, the answer is a value of one of the three kinds.
+    let samples = [
+        "", "\r\n", "\r\n\r\n", "\n\n", "\r", "\r\r\r\r", ":", ": :\r\n\r\n", "GET", "GET / HTTP/1.1",
+        "GET / HTTP/1.1\r\n", "GET / HTTP/1.1\r\n\r", "GET / HTTP/1.1\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost", "GET / HTTP/1.1\r\nHost:\r\n\r\n",
+        byteString(0), byteString(255), repeat(byteString(255), 100),
+        repeat("\r\n", 50), repeat(" ", 100), repeat(":", 100), repeat("GET / HTTP/1.1\r\n", 5),
+        "GET / HTTP/1.1\r\nHost: h\r\n" + repeat("X: y\r\n", 20) + "\r\n",
+        "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\n" + byteString(0) + byteString(0)
+    ];
+    let i = 0;
+    while (i < __runtime_array_length(samples)) {
+        let result = parse(samples[i], smallLimits());
+        let o = outcome(result);
+        let known = o == "ok" || o == "nothing" || o == 400 || o == 408 || o == 413 || o == 414
+            || o == 431 || o == 501 || o == 505;
+        if (!known) {
+            return "sample " + __int_to_string(i) + ": " + show(o);
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// ---------------------------------------------------- reads that fail or end
+
+function test_a_peer_that_sends_nothing_gets_no_response() {
+    return all([
+        ["closed at once", outcome(HttpServerRequest_Read(new FakeClient([]), smallLimits())), "nothing"],
+        ["timed out at once", outcome(HttpServerRequest_Read(new FakeClient([null]), smallLimits())), "nothing"]
+    ]);
+}
+
+function test_a_peer_that_stops_mid_head_is_408_or_400() {
+    return all([
+        ["stalled", outcome(HttpServerRequest_Read(new FakeClient(["GET / HTT", null]), smallLimits())), 408],
+        ["closed", outcome(HttpServerRequest_Read(new FakeClient(["GET / HTT"]), smallLimits())), 400],
+        ["closed after the line", outcome(HttpServerRequest_Read(new FakeClient(["GET / HTTP/1.1\r\nHost: h\r\n"]), smallLimits())), 400]
+    ]);
+}
+
+function test_a_slow_trickle_is_cut_off_by_the_request_deadline() {
+    // Every read succeeds, one byte at a time, but the deadline has passed.
+    let limits = smallLimits();
+    limits.requestTimeoutMs = 1;
+    let pieces = [];
+    let i = 0;
+    while (i < 30) {
+        __runtime_array_push(pieces, "G");
+        i = i + 1;
+    }
+    let client = new FakeClient(pieces);
+    client.receive = function(buffer, offset, count) {
+        // Spend more than the 1 ms deadline per read.
+        let until = __clock_gettime() + 0.01;
+        while (__clock_gettime() < until) {
+        }
+        return 0 - 1;
+    };
+    let result = HttpServerRequest_Read(client, limits);
+    return expectEq("trickle", outcome(result), "nothing");
+}
+
+function test_a_trickling_peer_after_some_bytes_is_408() {
+    let limits = smallLimits();
+    limits.requestTimeoutMs = 1;
+    let state = [0];
+    let client = new FakeClient([]);
+    client.receive = function(buffer, offset, count) {
+        let until = __clock_gettime() + 0.01;
+        while (__clock_gettime() < until) {
+        }
+        state[0] = state[0] + 1;
+        let source = Buffer_FromString("G");
+        Buffer_CopyTo(source, buffer, offset, 1);
+        Buffer_Dispose(source);
+        return 1;
+    };
+    let result = HttpServerRequest_Read(client, limits);
+    return all([
+        ["status", outcome(result), 408],
+        ["gave up quickly", state[0] < 5, true]
+    ]);
+}
+
+// -------------------------------------------------------------- valid requests
+
+function test_a_request_is_parsed_into_its_parts() {
+    let raw = "GET /path/to/it?a=1&b=2 HTTP/1.1\r\nHost: example.com\r\nX-Token: abc\r\n\r\n";
+    let request = parse(raw);
+    if (outcome(request) != "ok") {
+        return "expected ok, got " + show(outcome(request));
+    }
+    return all([
+        ["method", request.method, "GET"],
+        ["target", request.target, "/path/to/it?a=1&b=2"],
+        ["path", request.path, "/path/to/it"],
+        ["query", request.query, "a=1&b=2"],
+        ["version", request.version, "1.1"],
+        ["host", request.headers.get("host"), "example.com"],
+        ["case-insensitive", request.headers.get("X-TOKEN"), "abc"],
+        ["has", request.headers.has("x-token"), true],
+        ["missing", request.headers.has("nope"), false],
+        ["body", request.body, ""]
+    ]);
+}
+
+function test_query_is_split_at_the_first_question_mark() {
+    let a = parse("GET /a?b=c?d HTTP/1.1\r\nHost: h\r\n\r\n");
+    let b = parse("GET /a? HTTP/1.1\r\nHost: h\r\n\r\n");
+    let c = parse("GET / HTTP/1.1\r\nHost: h\r\n\r\n");
+    return all([
+        ["path a", a.path, "/a"],
+        ["query a", a.query, "b=c?d"],
+        ["path b", b.path, "/a"],
+        ["empty query", b.query, ""],
+        ["path c", c.path, "/"],
+        ["no query", c.query, ""]
+    ]);
+}
+
+function test_http_1_0_needs_no_host_and_1_1_does() {
+    let old = parse("GET / HTTP/1.0\r\n\r\n");
+    return all([
+        ["1.0", outcome(old), "ok"],
+        ["version", old.version, "1.0"],
+        ["1.1 without host", outcome(parse("GET / HTTP/1.1\r\n\r\n")), 400],
+        ["1.1 with other headers", outcome(parse("GET / HTTP/1.1\r\nX: y\r\n\r\n")), 400]
+    ]);
+}
+
+function test_options_star_and_other_methods_are_accepted() {
+    let star = parse("OPTIONS * HTTP/1.1\r\nHost: h\r\n\r\n");
+    return all([
+        ["options star", outcome(star), "ok"],
+        ["star path", star.path, "*"],
+        ["post", outcome(parse("POST /x HTTP/1.1\r\nHost: h\r\n\r\n")), "ok"],
+        ["delete", outcome(parse("DELETE /x HTTP/1.1\r\nHost: h\r\n\r\n")), "ok"],
+        ["patch", outcome(parse("PATCH /x HTTP/1.1\r\nHost: h\r\n\r\n")), "ok"],
+        ["custom upper-case method", outcome(parse("M-SEARCH /x HTTP/1.1\r\nHost: h\r\n\r\n")), "ok"]
+    ]);
+}
+
+function test_a_request_split_at_every_byte_parses_the_same() {
+    let raw = "POST /p?q=1 HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\nX-A: b\r\n\r\ndata";
+    let pieces = [];
+    let i = 0;
+    let handle = __alloc_bytes(__string_length(raw));
+    __string_to_bytes(raw, handle, 0);
+    while (i < __string_length(raw)) {
+        __runtime_array_push(pieces, __bytes_to_string(handle, i, 1));
+        i = i + 1;
+    }
+    __free_bytes(handle);
+    let request = HttpServerRequest_Read(new FakeClient(pieces), HttpLimits_Default());
+    if (outcome(request) != "ok") {
+        return "expected ok, got " + show(outcome(request));
+    }
+    return all([
+        ["method", request.method, "POST"],
+        ["path", request.path, "/p"],
+        ["query", request.query, "q=1"],
+        ["x-a", request.headers.get("x-a"), "b"],
+        ["body", request.body, "data"]
+    ]);
+}
+
+function test_binary_bodies_keep_their_bytes() {
+    let body = "a" + byteString(0) + byteString(255) + "b";
+    let raw = "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\n\r\n" + body;
+    let request = parse(raw, smallLimits());
+    if (outcome(request) != "ok") {
+        return "expected ok, got " + show(outcome(request));
+    }
+    return all([
+        ["length", __string_length(request.body), 4],
+        ["bytes", request.body, body]
+    ]);
+}
+
+// -------------------------------------------------------------------- responses
+
+function test_response_builders_fill_in_the_phrase_and_defaults() {
+    let created = HttpServerResponse_Create(201);
+    let text = HttpServerResponse_Text(404, "gone");
+    return all([
+        ["created phrase", created.statusText, "Created"],
+        ["created body", created.body, ""],
+        ["created headers", created.headers instanceof HttpHeaders, true],
+        ["text status", text.statusCode, 404],
+        ["text phrase", text.statusText, "Not Found"],
+        ["text body", text.body, "gone"],
+        ["text type", text.headers.get("content-type"), "text/plain; charset=utf-8"],
+        ["unknown code has no phrase", HttpStatus_ReasonPhrase(299), ""],
+        ["null body becomes empty", HttpServerResponse_Create(200, null).body, ""]
+    ]);
+}
+
+function test_every_known_status_has_a_phrase() {
+    let codes = [100, 200, 201, 202, 204, 206, 301, 302, 303, 304, 307, 308, 400, 401, 403, 404, 405, 408, 409,
+                 411, 413, 414, 415, 422, 429, 431, 500, 501, 502, 503, 504, 505];
+    let i = 0;
+    while (i < __runtime_array_length(codes)) {
+        if (HttpStatus_ReasonPhrase(codes[i]) == "") {
+            return "no phrase for " + __int_to_string(codes[i]);
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+function test_serialized_response_has_correct_framing() {
+    let headers = new HttpHeaders();
+    headers.set("X-One", "1");
+    let response = HttpServerResponse_Create(200, "hello", headers);
+    let wire = HttpServerResponse_Serialize(response);
+    return expectEq("wire", wire,
+        "HTTP/1.1 200 OK\r\nX-One: 1\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello");
+}
+
+function test_content_length_counts_bytes_not_characters() {
+    let wire = HttpServerResponse_Serialize(HttpServerResponse_Create(200, "caf" + byteString(195) + byteString(169)));
+    return expectEq("length", wire,
+        "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\ncaf" + byteString(195) + byteString(169));
+}
+
+function test_handler_headers_cannot_break_the_framing() {
+    let headers = new HttpHeaders();
+    headers.set("Content-Length", "999");
+    headers.set("connection", "keep-alive");
+    headers.set("Transfer-Encoding", "chunked");
+    headers.set("X-Keep", "yes");
+    let wire = HttpServerResponse_Serialize(HttpServerResponse_Create(200, "ab", headers));
+    return expectEq("wire", wire,
+        "HTTP/1.1 200 OK\r\nX-Keep: yes\r\nContent-Length: 2\r\nConnection: close\r\n\r\nab");
+}
+
+function test_head_responses_keep_the_length_but_send_no_body() {
+    let wire = HttpServerResponse_Serialize(HttpServerResponse_Create(200, "hello"), "HEAD");
+    return expectEq("wire", wire, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n");
+}
+
+function test_bodyless_statuses_send_no_body() {
+    return all([
+        ["204", HttpServerResponse_Serialize(HttpServerResponse_Create(204, "x")),
+            "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"],
+        ["304", HttpServerResponse_Serialize(HttpServerResponse_Create(304, "x")),
+            "HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n"],
+        ["100", HttpServerResponse_Serialize(HttpServerResponse_Create(100, "x")),
+            "HTTP/1.1 100 Continue\r\nConnection: close\r\n\r\n"]
+    ]);
+}
+
+function test_a_response_with_its_own_status_text_and_no_phrase() {
+    let custom = new HttpResponse(200, "Fine", new HttpHeaders(), "");
+    let blank = new HttpResponse(299, "", new HttpHeaders(), "");
+    let nothing = new HttpResponse(200, null, null, null);
+    return all([
+        ["custom text", HttpServerResponse_Serialize(custom),
+            "HTTP/1.1 200 Fine\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"],
+        ["no phrase", HttpServerResponse_Serialize(blank),
+            "HTTP/1.1 299 \r\nContent-Length: 0\r\nConnection: close\r\n\r\n"],
+        ["null fields", HttpServerResponse_Serialize(nothing),
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"],
+        ["null fields validate", HttpServerResponse_Validate(nothing), null]
+    ]);
+}
+
+function test_response_validation_rejects_what_cannot_be_written() {
+    let good = HttpServerResponse_Create(200, "ok");
+    return all([
+        ["good", HttpServerResponse_Validate(good), null],
+        ["a string", __runtime_value_kind(HttpServerResponse_Validate("boom")), "string"],
+        ["null", __runtime_value_kind(HttpServerResponse_Validate(null)), "string"],
+        ["a number", __runtime_value_kind(HttpServerResponse_Validate(42)), "string"],
+        ["status 99", __runtime_value_kind(HttpServerResponse_Validate(new HttpResponse(99, "", null, ""))), "string"],
+        ["status 600", __runtime_value_kind(HttpServerResponse_Validate(new HttpResponse(600, "", null, ""))), "string"],
+        ["status text", __runtime_value_kind(HttpServerResponse_Validate(new HttpResponse("200", "", null, ""))), "string"],
+        ["CR in phrase", __runtime_value_kind(HttpServerResponse_Validate(new HttpResponse(200, "a\rb", null, ""))), "string"],
+        ["LF in phrase", __runtime_value_kind(HttpServerResponse_Validate(new HttpResponse(200, "a\nb", null, ""))), "string"],
+        ["phrase not text", __runtime_value_kind(HttpServerResponse_Validate(new HttpResponse(200, 5, null, ""))), "string"],
+        ["body not text", __runtime_value_kind(HttpServerResponse_Validate(new HttpResponse(200, "", null, 5))), "string"],
+        ["headers not HttpHeaders", __runtime_value_kind(HttpServerResponse_Validate(new HttpResponse(200, "", "x", ""))), "string"]
+    ]);
+}
+
+// -------------------------------------------------------------------- the server
+
+function test_start_reports_bad_limits_as_a_value() {
+    let limits = HttpLimits_Default();
+    limits.maxBodyBytes = 0 - 5;
+    let server = new HttpServer("127.0.0.1", 0, limits);
+    return all([
+        ["error", __runtime_value_kind(server.start()), "string"],
+        ["not listening", server.isListening, false]
+    ]);
+}
+
+function test_serving_without_starting_or_without_a_handler_is_an_error_value() {
+    let server = new HttpServer("127.0.0.1", 0);
+    let handler = function(request) { return HttpServerResponse_Text(200, "x"); };
+    return all([
+        ["acceptOne before start", __runtime_value_kind(server.acceptOne(handler)), "string"],
+        ["serve before start", __runtime_value_kind(server.serve(handler)), "string"],
+        ["acceptOne without handler", __runtime_value_kind(server.acceptOne(null)), "string"],
+        ["serve without handler", __runtime_value_kind(server.serve("nope")), "string"],
+        ["stop is harmless", server.stop(), null],
+        ["dispose is harmless", server.dispose(), null]
+    ]);
+}
+
+function test_a_server_uses_default_limits_unless_given_others() {
+    let plain = new HttpServer("127.0.0.1", 0);
+    let custom = HttpLimits_Default();
+    custom.maxBodyBytes = 7;
+    let configured = new HttpServer("127.0.0.1", 0, custom);
+    return all([
+        ["default", plain.limits.maxBodyBytes, 4194304],
+        ["custom", configured.limits.maxBodyBytes, 7]
+    ]);
+}

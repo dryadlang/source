@@ -1,0 +1,109 @@
+// @std/net/http/http_limits.dryad
+// Input limits for the HTTP server. Every input a client controls has a named
+// limit with a default here, so no number is buried in the parser. A server is
+// built with an HttpLimits; change a field on HttpLimits_Default() to override.
+//
+// A request that goes over a limit is answered with the matching 4xx status
+// and the connection is closed. It never reaches the handler, and it does not
+// affect any other connection.
+
+// Request line (`METHOD SP target SP HTTP/1.1`), in bytes, without the CRLF.
+// 8 KiB is what Apache and nginx allow for the whole line; real URLs are far
+// shorter, and a longer one is almost always an attack or a client bug.
+let HttpLimits_DefaultMaxRequestLineLength = 8192;
+
+// Number of header lines. 100 is Apache's default and plenty for browsers
+// and API clients (a browser sends roughly 15).
+let HttpLimits_DefaultMaxHeaderCount = 100;
+
+// Header name + value bytes, summed over every header line (the ": " and
+// CRLF are not counted). 32 KiB is nginx's default budget for large headers
+// and leaves room for cookies and auth tokens.
+let HttpLimits_DefaultMaxHeaderBytes = 32768;
+
+// One header value, in bytes. 8 KiB is the per-line limit of Apache, nginx
+// and most proxies, so a value that passes here passes upstream too.
+let HttpLimits_DefaultMaxHeaderValueLength = 8192;
+
+// Request body, in bytes, checked against Content-Length before the body is
+// read. 4 MiB covers JSON and form posts. A server that takes uploads raises
+// it on purpose; the default must not let one request pin a lot of memory.
+let HttpLimits_DefaultMaxBodyBytes = 4194304;
+
+// How long one read or write may wait for the peer, in milliseconds.
+let HttpLimits_DefaultTimeoutMs = 5000;
+
+// How long the whole request (line, headers and body) may take to arrive, in
+// milliseconds. The per-read timeout alone would let a client that sends one
+// byte every few seconds hold the (single) connection slot forever.
+let HttpLimits_DefaultRequestTimeoutMs = 30000;
+
+// The room a header line needs on top of its name and value: the colon, the
+// optional whitespace around the value and the CRLF. Used to size the one
+// buffer the request head is read into (see HttpLimits_HeadCapacity).
+let _HttpLimits_HeaderLineOverhead = 64;
+
+class HttpLimits {
+    constructor() {
+        this.maxRequestLineLength = HttpLimits_DefaultMaxRequestLineLength;
+        this.maxHeaderCount = HttpLimits_DefaultMaxHeaderCount;
+        this.maxHeaderBytes = HttpLimits_DefaultMaxHeaderBytes;
+        this.maxHeaderValueLength = HttpLimits_DefaultMaxHeaderValueLength;
+        this.maxBodyBytes = HttpLimits_DefaultMaxBodyBytes;
+        this.timeoutMs = HttpLimits_DefaultTimeoutMs;
+        this.requestTimeoutMs = HttpLimits_DefaultRequestTimeoutMs;
+    }
+}
+
+function HttpLimits_Default() {
+    return new HttpLimits();
+}
+
+function _HttpLimits_checkInteger(label, value, minimum) {
+    if (__runtime_value_kind(value) != "integer" || value < minimum) {
+        return label + " must be an integer >= " + __int_to_string(minimum);
+    }
+    return null;
+}
+
+// Returns null when `limits` can be used, or an error string. A server checks
+// this at construction so a bad number fails early instead of misbehaving on
+// the first request.
+function HttpLimits_Validate(limits) {
+    if (!(limits instanceof HttpLimits)) {
+        return "limits must be an HttpLimits";
+    }
+    let err = _HttpLimits_checkInteger("maxRequestLineLength", limits.maxRequestLineLength, 1);
+    if (err == null) {
+        err = _HttpLimits_checkInteger("maxHeaderCount", limits.maxHeaderCount, 0);
+    }
+    if (err == null) {
+        err = _HttpLimits_checkInteger("maxHeaderBytes", limits.maxHeaderBytes, 0);
+    }
+    if (err == null) {
+        err = _HttpLimits_checkInteger("maxHeaderValueLength", limits.maxHeaderValueLength, 0);
+    }
+    if (err == null) {
+        err = _HttpLimits_checkInteger("maxBodyBytes", limits.maxBodyBytes, 0);
+    }
+    // A timeout of 0 would mean "wait forever", which is exactly what a
+    // server must never do.
+    if (err == null) {
+        err = _HttpLimits_checkInteger("timeoutMs", limits.timeoutMs, 1);
+    }
+    if (err == null) {
+        err = _HttpLimits_checkInteger("requestTimeoutMs", limits.requestTimeoutMs, 1);
+    }
+    return err;
+}
+
+// Most bytes the request line and header section can occupy, terminating
+// blank line included. Reading stops, and the request is rejected, if the
+// head is not complete by then, so the read buffer is bounded no matter what
+// the client sends.
+function HttpLimits_HeadCapacity(limits) {
+    return limits.maxRequestLineLength + 2
+        + limits.maxHeaderBytes
+        + limits.maxHeaderCount * _HttpLimits_HeaderLineOverhead
+        + 2;
+}

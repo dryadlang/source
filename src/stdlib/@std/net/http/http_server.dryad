@@ -1,0 +1,264 @@
+// @std/net/http/http_server.dryad
+// HTTP/1.1 server: accepts connections on a TcpListener, reads and parses one
+// request per connection under HttpLimits, calls a handler, writes the
+// response, and closes. Scope is parsing, limits and request/response
+// plumbing; routing, sessions and the like belong to the layer above.
+//
+//     let server = new HttpServer("127.0.0.1", 8080);
+//     server.start();
+//     server.serve(function(request) {
+//         return HttpServerResponse_Text(200, "hello " + request.path);
+//     });
+//
+// Synchronous: one connection is handled at a time, start to finish, like the
+// rest of the stdlib. That is also why every response is `Connection: close`.
+// Keep-alive would let one idle client hold the only connection slot, so it is
+// deliberately not offered; the limits and timeouts in HttpLimits guarantee a
+// slow or hostile client frees the slot within a bounded time.
+//
+// Errors are values. A bad request, an I/O failure on the connection, or a
+// handler that returns an error value or something that is not an
+// HttpResponse closes (or answers) that one connection and the server goes on
+// to the next. Nothing in here throws.
+
+import { TcpListener } from "@std/net/tcp_listener";
+import { Shutdown_Write } from "@std/net/constants";
+import {
+    HttpLimits_Default,
+    HttpLimits_Validate
+} from "@std/net/http/http_limits";
+import {
+    HttpRequestError,
+    HttpServerRequest_Read
+} from "@std/net/http/http_server_request";
+import {
+    HttpServerResponse_Text,
+    HttpServerResponse_Validate,
+    HttpServerResponse_Serialize
+} from "@std/net/http/http_server_response";
+import {
+    Buffer_New,
+    Buffer_FromString,
+    Buffer_Dispose,
+    Buffer_Len
+} from "@std/buffers/buffer";
+import {
+    ArgumentException,
+    InvalidOperationException
+} from "@std/core/exceptions";
+import { IResource } from "@std/core/resource";
+
+// After a rejected request, how long and how much of what the client is still
+// sending is read and thrown away before closing. Closing a socket with unread
+// data makes the kernel reset the connection, and the reset can destroy the
+// 4xx response before the client reads it. Bounded, so it is no way to hold
+// the server either.
+let _HttpServer_LingerMs = 100;
+let _HttpServer_LingerTotalMs = 500;
+let _HttpServer_LingerMaxBytes = 65536;
+
+// serve() gives up after this many accept failures in a row (the listener is
+// broken, not one connection).
+let _HttpServer_MaxAcceptFailures = 16;
+
+function _HttpServer_isError(value) {
+    return __runtime_value_kind(value) == "string";
+}
+
+// Sends all of `text`, looping over short writes. Null on success, or an error
+// string (including when the peer is too slow: see HttpLimits.requestTimeoutMs).
+function _HttpServer_writeAll(client, text, limits) {
+    let buf = Buffer_FromString(text);
+    if (_HttpServer_isError(buf)) {
+        return buf;
+    }
+    let length = Buffer_Len(buf);
+    let sent = 0;
+    let err = null;
+    let startedAt = __clock_gettime();
+    while (sent < length && err == null) {
+        if ((__clock_gettime() - startedAt) * 1000 > limits.requestTimeoutMs) {
+            err = "write timed out";
+        } else {
+            let n = client.send(buf, sent, length - sent);
+            if (__runtime_value_kind(n) != "integer" || n <= 0) {
+                err = "send failed";
+            } else {
+                sent = sent + n;
+            }
+        }
+    }
+    Buffer_Dispose(buf);
+    return err;
+}
+
+// Closes `client`. When `drain` is set, first stops sending, then reads and
+// discards what the client is still sending (bounded) so the close does not
+// become a reset that eats the response just written.
+function _HttpServer_closeConnection(client, drain) {
+    if (drain && client._socket != null) {
+        client._socket.shutdown(Shutdown_Write);
+        let err = client.setTimeouts(_HttpServer_LingerMs, _HttpServer_LingerMs);
+        if (err == null) {
+            let buf = Buffer_New(4096);
+            let drained = 0;
+            let startedAt = __clock_gettime();
+            let going = true;
+            while (going && drained < _HttpServer_LingerMaxBytes
+                   && (__clock_gettime() - startedAt) * 1000 < _HttpServer_LingerTotalMs) {
+                let n = client.receive(buf, 0, 4096);
+                if (__runtime_value_kind(n) != "integer" || n <= 0) {
+                    going = false;
+                } else {
+                    drained = drained + n;
+                }
+            }
+            Buffer_Dispose(buf);
+        }
+    }
+    client.close();
+    return null;
+}
+
+// The response the server itself makes for a rejected request or a failed
+// handler: the status's phrase and a short plain-text reason.
+function _HttpServer_errorResponse(status, message) {
+    return HttpServerResponse_Text(status, message + "\n");
+}
+
+// Calls the handler and returns an HttpResponse to send. A handler that
+// returns an error value, a non-response, or an invalid response gets a 500;
+// the detail stays on the server (nothing about the failure is sent to the
+// client).
+function _HttpServer_dispatch(handler, request) {
+    let result = handler(request);
+    if (_HttpServer_isError(result)) {
+        return _HttpServer_errorResponse(500, "Internal Server Error");
+    }
+    if (HttpServerResponse_Validate(result) != null) {
+        return _HttpServer_errorResponse(500, "Internal Server Error");
+    }
+    return result;
+}
+
+// Serves one accepted connection from start to close. Always closes `client`
+// and always returns null.
+function _HttpServer_serveConnection(client, handler, limits) {
+    let err = client.setTimeouts(limits.timeoutMs, limits.timeoutMs);
+    if (err != null) {
+        return _HttpServer_closeConnection(client, false);
+    }
+
+    let request = HttpServerRequest_Read(client, limits);
+    if (request == null) {
+        // Nothing arrived, or the socket failed: nobody to answer.
+        return _HttpServer_closeConnection(client, false);
+    }
+    if (request instanceof HttpRequestError) {
+        let rejection = _HttpServer_errorResponse(request.status, request.message);
+        _HttpServer_writeAll(client, HttpServerResponse_Serialize(rejection, "GET"), limits);
+        return _HttpServer_closeConnection(client, true);
+    }
+
+    let response = _HttpServer_dispatch(handler, request);
+    _HttpServer_writeAll(client, HttpServerResponse_Serialize(response, request.method), limits);
+    return _HttpServer_closeConnection(client, false);
+}
+
+class HttpServer implements IResource {
+    // `limits` is an HttpLimits (null: HttpLimits_Default()). Port 0 picks a
+    // free port; read it from `port` after start(). A bad limit or host is
+    // reported by start(), as an error value.
+    constructor(host, port, limits = null, backlog = 128) {
+        this._listener = new TcpListener(host, port, backlog);
+        this.limits = limits;
+        if (limits == null) {
+            this.limits = HttpLimits_Default();
+        }
+    }
+
+    port: number {
+        get {
+            return this._listener.port;
+        }
+    }
+
+    isListening: boolean {
+        get {
+            return this._listener.isListening;
+        }
+    }
+
+    // Binds and listens. Null on success (also when already listening), or an
+    // error value.
+    start() {
+        let err = HttpLimits_Validate(this.limits);
+        if (err != null) {
+            return ArgumentException(err);
+        }
+        return this._listener.start();
+    }
+
+    // Stops listening. Safe to call from inside a handler: the connection
+    // being served finishes, and serve() returns afterwards.
+    stop() {
+        return this._listener.stop();
+    }
+
+    // Waits for one connection and serves it completely (read, handler, write,
+    // close). Returns null once a connection was served, including one that
+    // was rejected or answered with a 4xx/5xx, which are the client's or the
+    // handler's problem and not the server's. Returns an error value only if
+    // there was nothing to serve: the server is not started, the handler is not
+    // a function, or accepting failed.
+    acceptOne(handler) {
+        if (__runtime_value_kind(handler) != "function") {
+            return ArgumentException("handler must be a function");
+        }
+        let client = this._listener.accept();
+        if (_HttpServer_isError(client)) {
+            return client;
+        }
+        return _HttpServer_serveConnection(client, handler, this.limits);
+    }
+
+    // Serves connections one after another until stop() is called or, when
+    // `maxConnections` is >= 0, that many have been served. Blocks. Returns null
+    // on a normal end, or an error value if the server was never started, the
+    // handler is not a function, or the listener keeps failing.
+    serve(handler, maxConnections = 0 - 1) {
+        if (__runtime_value_kind(handler) != "function") {
+            return ArgumentException("handler must be a function");
+        }
+        if (!this._listener.isListening) {
+            return InvalidOperationException("Server is not started");
+        }
+        let served = 0;
+        let failures = 0;
+        let result = null;
+        let going = true;
+        while (going && this._listener.isListening && (maxConnections < 0 || served < maxConnections)) {
+            let err = this.acceptOne(handler);
+            if (err == null) {
+                served = served + 1;
+                failures = 0;
+            } else if (this._listener.isListening) {
+                failures = failures + 1;
+                if (failures >= _HttpServer_MaxAcceptFailures) {
+                    result = err;
+                    going = false;
+                }
+            }
+        }
+        return result;
+    }
+
+    dispose() {
+        return this.stop();
+    }
+}
+
+// A server for `host`:`port`. `limits` is an HttpLimits, or null for the defaults.
+function HttpServer_Create(host, port, limits = null) {
+    return new HttpServer(host, port, limits);
+}

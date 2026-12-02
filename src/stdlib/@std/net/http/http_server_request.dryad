@@ -1,0 +1,522 @@
+// @std/net/http/http_server_request.dryad
+// Reads and parses one HTTP/1.1 request from a connection, under HttpLimits.
+//
+// Strict by design: CRLF line endings only, one space between the parts of the
+// request line, no whitespace before the header colon, no folded headers, no
+// control bytes, and no duplicate Host or Content-Length. Anything else is a
+// 400, because ambiguity in parsing is how request smuggling starts.
+//
+// Reading is bounded three ways: the head goes into one buffer sized from the
+// limits (HttpLimits_HeadCapacity), the body size is checked against
+// Content-Length before a byte of it is read, and every read has a deadline.
+// Nothing here throws; every outcome is a value (see HttpServerRequest_Read).
+
+import { HttpHeaders } from "@std/net/http/http_headers";
+import { _Http_toLowerAscii } from "@std/net/http/http_string";
+import {
+    HttpLimits,
+    HttpLimits_HeadCapacity
+} from "@std/net/http/http_limits";
+import {
+    Buffer_New,
+    Buffer_FromString,
+    Buffer_AsString,
+    Buffer_Dispose,
+    Buffer_Slice,
+    Buffer_CopyTo,
+    Buffer_GetActualHandle
+} from "@std/buffers/buffer";
+
+// A request, as the handler sees it. `path` and `query` are the raw target
+// split at the first `?`, not percent-decoded (decoding is the router's call).
+// `headers` is an HttpHeaders, so lookups ignore case. `version` is "1.0" or
+// "1.1". `body` is "" when there is none.
+class HttpServerRequest {
+    constructor(method, target, path, query, version, headers, body) {
+        this.method = method;
+        this.target = target;
+        this.path = path;
+        this.query = query;
+        this.version = version;
+        this.headers = headers;
+        this.body = body;
+    }
+}
+
+// Why a request was rejected: the status to answer with and a short reason.
+class HttpRequestError {
+    constructor(status, message) {
+        this.status = status;
+        this.message = message;
+    }
+}
+
+// Bytes asked of the socket per read, at most. Small reads keep the head
+// buffer from taking in much of a body that is about to be rejected.
+let _HttpServer_ReadChunk = 4096;
+
+function _HttpServer_reject(status, message) {
+    return new HttpRequestError(status, message);
+}
+
+// RFC 9110 token bytes: letters, digits and !#$%&'*+-.^_`|~
+function _HttpServer_isTokenByte(b) {
+    if (b >= 48 && b <= 57) {
+        return true;
+    }
+    if (b >= 65 && b <= 90) {
+        return true;
+    }
+    if (b >= 97 && b <= 122) {
+        return true;
+    }
+    return b == 33 || b == 35 || b == 36 || b == 37 || b == 38 || b == 39
+        || b == 42 || b == 43 || b == 45 || b == 46 || b == 94 || b == 95
+        || b == 96 || b == 124 || b == 126;
+}
+
+// A control byte other than HT, or DEL. CR and LF are checked separately.
+function _HttpServer_isControlByte(b) {
+    return (b < 32 && b != 9) || b == 127;
+}
+
+function _HttpServer_isOws(b) {
+    return b == 32 || b == 9;
+}
+
+function _HttpServer_text(handle, start, end) {
+    return __bytes_to_string(handle, start, end - start);
+}
+
+// Valid method: 1+ of A-Z, '-' and '_'. Methods are case-sensitive, so a
+// lowercase `get` is rejected rather than guessed at.
+function _HttpServer_validMethod(handle, start, end) {
+    if (end <= start) {
+        return false;
+    }
+    let i = start;
+    while (i < end) {
+        let b = __buffer_get(handle, i);
+        if (!((b >= 65 && b <= 90) || b == 45 || b == 95)) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// "1.0" / "1.1" for a supported version; 505 for a well-formed other
+// `HTTP/d.d`; 400 for anything else.
+function _HttpServer_parseVersion(text) {
+    if (text == "HTTP/1.1") {
+        return "1.1";
+    }
+    if (text == "HTTP/1.0") {
+        return "1.0";
+    }
+    if (__string_length(text) == 8) {
+        let handle = __alloc_bytes(8);
+        __string_to_bytes(text, handle, 0);
+        let wellFormed = __buffer_get(handle, 0) == 72 && __buffer_get(handle, 1) == 84
+            && __buffer_get(handle, 2) == 84 && __buffer_get(handle, 3) == 80
+            && __buffer_get(handle, 4) == 47
+            && __buffer_get(handle, 5) >= 48 && __buffer_get(handle, 5) <= 57
+            && __buffer_get(handle, 6) == 46
+            && __buffer_get(handle, 7) >= 48 && __buffer_get(handle, 7) <= 57;
+        __free_bytes(handle);
+        if (wellFormed) {
+            return _HttpServer_reject(505, "HTTP version not supported");
+        }
+    }
+    return _HttpServer_reject(400, "Malformed HTTP version");
+}
+
+// Parses the request line in handle[0, end). Returns [method, target, path,
+// query, version] or an HttpRequestError.
+function _HttpServer_parseRequestLine(handle, end) {
+    // Exactly two spaces separate three non-empty parts.
+    let firstSpace = 0 - 1;
+    let secondSpace = 0 - 1;
+    let i = 0;
+    while (i < end) {
+        let b = __buffer_get(handle, i);
+        if (_HttpServer_isControlByte(b)) {
+            return _HttpServer_reject(400, "Control character in request line");
+        }
+        if (b == 32) {
+            if (firstSpace < 0) {
+                firstSpace = i;
+            } else if (secondSpace < 0) {
+                secondSpace = i;
+            } else {
+                return _HttpServer_reject(400, "Malformed request line");
+            }
+        }
+        i = i + 1;
+    }
+    if (firstSpace <= 0 || secondSpace < 0 || secondSpace == firstSpace + 1 || secondSpace + 1 >= end) {
+        return _HttpServer_reject(400, "Malformed request line");
+    }
+
+    if (!_HttpServer_validMethod(handle, 0, firstSpace)) {
+        return _HttpServer_reject(400, "Invalid method");
+    }
+    let method = _HttpServer_text(handle, 0, firstSpace);
+
+    let version = _HttpServer_parseVersion(_HttpServer_text(handle, secondSpace + 1, end));
+    if (version instanceof HttpRequestError) {
+        return version;
+    }
+
+    // Target: origin-form (`/path?query`), or `*` for OPTIONS. No fragment.
+    let targetStart = firstSpace + 1;
+    let first = __buffer_get(handle, targetStart);
+    let isStar = secondSpace == targetStart + 1 && first == 42 && method == "OPTIONS";
+    if (first != 47 && !isStar) {
+        return _HttpServer_reject(400, "Request target must start with /");
+    }
+    let queryStart = 0 - 1;
+    i = targetStart;
+    while (i < secondSpace) {
+        let b = __buffer_get(handle, i);
+        if (b == 35) {
+            return _HttpServer_reject(400, "Fragment in request target");
+        }
+        if (b == 63 && queryStart < 0) {
+            queryStart = i;
+        }
+        i = i + 1;
+    }
+    let path = "";
+    let query = "";
+    if (queryStart < 0) {
+        path = _HttpServer_text(handle, targetStart, secondSpace);
+    } else {
+        path = _HttpServer_text(handle, targetStart, queryStart);
+        query = _HttpServer_text(handle, queryStart + 1, secondSpace);
+    }
+    return [method, _HttpServer_text(handle, targetStart, secondSpace), path, query, version];
+}
+
+// Parses the header lines in handle[start, end) into `headers`. Returns null,
+// or an HttpRequestError. `end` is the index of the CR that starts the blank
+// line, so the last header line has no CRLF of its own inside the range.
+function _HttpServer_parseHeaders(handle, start, end, limits, headers) {
+    let count = 0;
+    let totalBytes = 0;
+    let lineStart = start;
+    while (lineStart < end) {
+        // Find the end of this line; a CR must be followed by LF.
+        let lineEnd = lineStart;
+        let next = end;
+        let found = false;
+        while (lineEnd < end && !found) {
+            let b = __buffer_get(handle, lineEnd);
+            if (b == 13) {
+                if (__buffer_get(handle, lineEnd + 1) != 10) {
+                    return _HttpServer_reject(400, "Bare CR in header");
+                }
+                found = true;
+                next = lineEnd + 2;
+            } else {
+                if (_HttpServer_isControlByte(b)) {
+                    return _HttpServer_reject(400, "Control character in header");
+                }
+                lineEnd = lineEnd + 1;
+            }
+        }
+        if (lineEnd == lineStart) {
+            return _HttpServer_reject(400, "Empty header line");
+        }
+        if (_HttpServer_isOws(__buffer_get(handle, lineStart))) {
+            return _HttpServer_reject(400, "Folded header lines are not supported");
+        }
+
+        // name ":" OWS value OWS. The name runs to the first non-token byte,
+        // which must be the colon (so no space before it, and a colon exists).
+        let colon = lineStart;
+        while (colon < lineEnd && _HttpServer_isTokenByte(__buffer_get(handle, colon))) {
+            colon = colon + 1;
+        }
+        if (colon == lineStart || colon >= lineEnd || __buffer_get(handle, colon) != 58) {
+            return _HttpServer_reject(400, "Malformed header line");
+        }
+        let valueStart = colon + 1;
+        while (valueStart < lineEnd && _HttpServer_isOws(__buffer_get(handle, valueStart))) {
+            valueStart = valueStart + 1;
+        }
+        let valueEnd = lineEnd;
+        while (valueEnd > valueStart && _HttpServer_isOws(__buffer_get(handle, valueEnd - 1))) {
+            valueEnd = valueEnd - 1;
+        }
+
+        count = count + 1;
+        if (count > limits.maxHeaderCount) {
+            return _HttpServer_reject(431, "Too many header fields");
+        }
+        if (valueEnd - valueStart > limits.maxHeaderValueLength) {
+            return _HttpServer_reject(431, "Header value too long");
+        }
+        totalBytes = totalBytes + (colon - lineStart) + (valueEnd - valueStart);
+        if (totalBytes > limits.maxHeaderBytes) {
+            return _HttpServer_reject(431, "Request header fields too large");
+        }
+
+        let name = _HttpServer_text(handle, lineStart, colon);
+        let value = _HttpServer_text(handle, valueStart, valueEnd);
+        if (headers.has(name)) {
+            let lower = _Http_toLowerAscii(name);
+            // Two lengths or two hosts disagree about the request's shape.
+            if (lower == "content-length" || lower == "host") {
+                return _HttpServer_reject(400, "Duplicate " + lower + " header");
+            }
+            // Other repeated fields are one comma-separated list (RFC 9110 5.3).
+            value = headers.get(name) + ", " + value;
+        }
+        let err = headers.set(name, value);
+        if (err != null) {
+            return _HttpServer_reject(400, "Invalid header");
+        }
+        lineStart = next;
+    }
+    return null;
+}
+
+// Content-Length as an integer >= 0; -1 if not all digits; -2 if it has too
+// many digits to be anything but over every limit.
+function _HttpServer_parseContentLength(text) {
+    let len = __string_length(text);
+    if (len == 0) {
+        return 0 - 1;
+    }
+    if (len > 15) {
+        return 0 - 2;
+    }
+    let handle = __alloc_bytes(len);
+    __string_to_bytes(text, handle, 0);
+    let value = 0;
+    let i = 0;
+    let bad = false;
+    while (i < len && !bad) {
+        let b = __buffer_get(handle, i);
+        if (b < 48 || b > 57) {
+            bad = true;
+        } else {
+            value = value * 10 + (b - 48);
+        }
+        i = i + 1;
+    }
+    __free_bytes(handle);
+    if (bad) {
+        return 0 - 1;
+    }
+    return value;
+}
+
+function _HttpServer_elapsedMs(startedAt) {
+    return (__clock_gettime() - startedAt) * 1000;
+}
+
+// A failed or stalled read. Once the client has sent something it is told it
+// was too slow (408); a connection that never sent a byte, or whose socket
+// failed, is just closed (null: nothing to answer).
+function _HttpServer_readFailure(sentSomething) {
+    if (sentSomething) {
+        return _HttpServer_reject(408, "Request timeout");
+    }
+    return null;
+}
+
+// Reads the body: `length` bytes, of which `prefix` bytes (already read along
+// with the head) start at `prefixOffset` in `headBuf`. Returns the body string
+// or an HttpRequestError.
+function _HttpServer_readBody(client, limits, startedAt, headBuf, prefixOffset, prefix, length) {
+    let bodyBuf = Buffer_New(length);
+    if (__runtime_value_kind(bodyBuf) == "string") {
+        return _HttpServer_reject(500, "Cannot allocate request body");
+    }
+    let got = prefix;
+    if (got > length) {
+        got = length;
+    }
+    if (got > 0) {
+        let view = Buffer_Slice(headBuf, prefixOffset, prefixOffset + got);
+        Buffer_CopyTo(view, bodyBuf, 0, got);
+        Buffer_Dispose(view);
+    }
+    let failure = null;
+    while (got < length && failure == null) {
+        if (_HttpServer_elapsedMs(startedAt) > limits.requestTimeoutMs) {
+            failure = _HttpServer_reject(408, "Request timeout");
+        } else {
+            let want = length - got;
+            if (want > _HttpServer_ReadChunk) {
+                want = _HttpServer_ReadChunk;
+            }
+            let n = client.receive(bodyBuf, got, want);
+            if (__runtime_value_kind(n) != "integer" || n < 0) {
+                failure = _HttpServer_reject(408, "Request timeout");
+            } else if (n == 0) {
+                failure = _HttpServer_reject(400, "Request body shorter than Content-Length");
+            } else {
+                got = got + n;
+            }
+        }
+    }
+    let body = "";
+    if (failure == null) {
+        body = Buffer_AsString(bodyBuf);
+    }
+    Buffer_Dispose(bodyBuf);
+    if (failure != null) {
+        return failure;
+    }
+    return body;
+}
+
+// Reads head + body from `client` into `buf` (the head buffer). See
+// HttpServerRequest_Read for the result.
+function _HttpServer_readFrom(client, limits, buf) {
+    let handle = Buffer_GetActualHandle(buf);
+    let capacity = HttpLimits_HeadCapacity(limits);
+    let startedAt = __clock_gettime();
+
+    // Phase 1: read until the blank line that ends the head. Each byte is
+    // looked at once, with the last three kept in b1..b3.
+    let total = 0;
+    let headEnd = 0 - 1;
+    let firstCrlf = 0 - 1;
+    let b1 = 0;
+    let b2 = 0;
+    let b3 = 0;
+    while (headEnd < 0) {
+        let want = capacity - total;
+        if (want > _HttpServer_ReadChunk) {
+            want = _HttpServer_ReadChunk;
+        }
+        if (want <= 0) {
+            // Full buffer, no end of head: the line, or the headers, are too big.
+            if (firstCrlf < 0) {
+                return _HttpServer_reject(414, "Request line too long");
+            }
+            return _HttpServer_reject(431, "Request header fields too large");
+        }
+        if (_HttpServer_elapsedMs(startedAt) > limits.requestTimeoutMs) {
+            return _HttpServer_readFailure(total > 0);
+        }
+        let n = client.receive(buf, total, want);
+        if (__runtime_value_kind(n) != "integer" || n < 0) {
+            return _HttpServer_readFailure(total > 0);
+        }
+        if (n == 0) {
+            if (total == 0) {
+                return null;
+            }
+            return _HttpServer_reject(400, "Incomplete request");
+        }
+
+        let i = total;
+        total = total + n;
+        while (i < total && headEnd < 0) {
+            let b = __buffer_get(handle, i);
+            if (b == 10) {
+                if (b1 != 13) {
+                    return _HttpServer_reject(400, "Bare LF in request head");
+                }
+                if (firstCrlf < 0) {
+                    firstCrlf = i - 1;
+                }
+                if (b3 == 13 && b2 == 10) {
+                    headEnd = i - 3;
+                }
+            }
+            b3 = b2;
+            b2 = b1;
+            b1 = b;
+            i = i + 1;
+        }
+
+        if (firstCrlf >= 0) {
+            if (firstCrlf > limits.maxRequestLineLength) {
+                return _HttpServer_reject(414, "Request line too long");
+            }
+        } else if (total - 1 > limits.maxRequestLineLength) {
+            // No end of line yet, and already more than the limit received.
+            return _HttpServer_reject(414, "Request line too long");
+        }
+    }
+
+    // Phase 2: parse the head. Everything after it in the buffer is body.
+    let line = _HttpServer_parseRequestLine(handle, firstCrlf);
+    if (line instanceof HttpRequestError) {
+        return line;
+    }
+    let headers = new HttpHeaders();
+    let headerErr = null;
+    if (headEnd > firstCrlf) {
+        headerErr = _HttpServer_parseHeaders(handle, firstCrlf + 2, headEnd, limits, headers);
+    }
+    if (headerErr != null) {
+        return headerErr;
+    }
+
+    let version = line[4];
+    if (version == "1.1" && !headers.has("Host")) {
+        return _HttpServer_reject(400, "HTTP/1.1 request without Host");
+    }
+
+    // Chunked (or any) request bodies are not supported: say so, rather than
+    // read a body whose end this server cannot find.
+    if (headers.has("Transfer-Encoding")) {
+        if (headers.has("Content-Length")) {
+            return _HttpServer_reject(400, "Both Transfer-Encoding and Content-Length");
+        }
+        return _HttpServer_reject(501, "Transfer-Encoding is not supported");
+    }
+
+    let length = 0;
+    if (headers.has("Content-Length")) {
+        length = _HttpServer_parseContentLength(headers.get("Content-Length"));
+        if (length == 0 - 1) {
+            return _HttpServer_reject(400, "Invalid Content-Length");
+        }
+        // Too big to read: decided from the header alone, before any body byte.
+        if (length == 0 - 2 || length > limits.maxBodyBytes) {
+            return _HttpServer_reject(413, "Request body too large");
+        }
+    }
+
+    let body = "";
+    if (length > 0) {
+        let expect = headers.get("Expect");
+        if (expect != null && _Http_toLowerAscii(expect) == "100-continue") {
+            let interim = Buffer_FromString("HTTP/1.1 100 Continue\r\n\r\n");
+            client.send(interim, 0, 25);
+            Buffer_Dispose(interim);
+        }
+        let bodyStart = headEnd + 4;
+        body = _HttpServer_readBody(client, limits, startedAt, buf, bodyStart, total - bodyStart, length);
+        if (body instanceof HttpRequestError) {
+            return body;
+        }
+    }
+    return new HttpServerRequest(line[0], line[1], line[2], line[3], version, headers, body);
+}
+
+// Reads one request from `client` (anything with receive(buffer, offset,
+// count) and send(buffer, offset, count), e.g. a TcpClient). Returns exactly
+// one of:
+//   an HttpServerRequest - a complete, valid request;
+//   an HttpRequestError  - reject it: answer with .status and close;
+//   null                 - nothing to answer (the peer sent nothing, or the
+//                          socket failed); just close.
+// Never throws, and never reads more than the limits allow.
+function HttpServerRequest_Read(client, limits) {
+    let buf = Buffer_New(HttpLimits_HeadCapacity(limits));
+    if (__runtime_value_kind(buf) == "string") {
+        return _HttpServer_reject(500, "Cannot allocate request buffer");
+    }
+    let result = _HttpServer_readFrom(client, limits, buf);
+    Buffer_Dispose(buf);
+    return result;
+}

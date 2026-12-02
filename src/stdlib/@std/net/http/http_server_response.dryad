@@ -1,0 +1,149 @@
+// @std/net/http/http_server_response.dryad
+// Building and serializing the response an HttpServer handler returns.
+//
+// A handler returns an HttpResponse, the same class the client parses
+// responses into: its fields (statusCode, statusText, headers, body) are
+// exactly what a server response needs, so there is no second class.
+// HttpServerResponse_Create / _Text build one with the reason phrase and
+// Content-Type filled in.
+//
+// The server owns message framing: it always writes `Content-Length` (the
+// byte length of the body) and `Connection: close`, and drops any handler
+// header with either name, or `Transfer-Encoding`, so the response on the
+// wire cannot disagree with the body that follows it.
+
+import { HttpHeaders } from "@std/net/http/http_headers";
+import { HttpResponse } from "@std/net/http/http_response";
+import { _Http_indexOf, _Http_toLowerAscii } from "@std/net/http/http_string";
+
+// Reason phrase for a status code ("" for a code with no standard phrase).
+function HttpStatus_ReasonPhrase(code) {
+    if (code == 100) { return "Continue"; }
+    if (code == 200) { return "OK"; }
+    if (code == 201) { return "Created"; }
+    if (code == 202) { return "Accepted"; }
+    if (code == 204) { return "No Content"; }
+    if (code == 206) { return "Partial Content"; }
+    if (code == 301) { return "Moved Permanently"; }
+    if (code == 302) { return "Found"; }
+    if (code == 303) { return "See Other"; }
+    if (code == 304) { return "Not Modified"; }
+    if (code == 307) { return "Temporary Redirect"; }
+    if (code == 308) { return "Permanent Redirect"; }
+    if (code == 400) { return "Bad Request"; }
+    if (code == 401) { return "Unauthorized"; }
+    if (code == 403) { return "Forbidden"; }
+    if (code == 404) { return "Not Found"; }
+    if (code == 405) { return "Method Not Allowed"; }
+    if (code == 408) { return "Request Timeout"; }
+    if (code == 409) { return "Conflict"; }
+    if (code == 411) { return "Length Required"; }
+    if (code == 413) { return "Content Too Large"; }
+    if (code == 414) { return "URI Too Long"; }
+    if (code == 415) { return "Unsupported Media Type"; }
+    if (code == 422) { return "Unprocessable Content"; }
+    if (code == 429) { return "Too Many Requests"; }
+    if (code == 431) { return "Request Header Fields Too Large"; }
+    if (code == 500) { return "Internal Server Error"; }
+    if (code == 501) { return "Not Implemented"; }
+    if (code == 502) { return "Bad Gateway"; }
+    if (code == 503) { return "Service Unavailable"; }
+    if (code == 504) { return "Gateway Timeout"; }
+    if (code == 505) { return "HTTP Version Not Supported"; }
+    return "";
+}
+
+// A response with `statusCode`, the standard reason phrase, `body` ("" if
+// null) and `headers` (an empty HttpHeaders if null).
+function HttpServerResponse_Create(statusCode, body = "", headers = null) {
+    if (headers == null) {
+        headers = new HttpHeaders();
+    }
+    if (body == null) {
+        body = "";
+    }
+    return new HttpResponse(statusCode, HttpStatus_ReasonPhrase(statusCode), headers, body);
+}
+
+// A plain-text response: `text` as the body, with a Content-Type header.
+function HttpServerResponse_Text(statusCode, text) {
+    let headers = new HttpHeaders();
+    headers.set("Content-Type", "text/plain; charset=utf-8");
+    return HttpServerResponse_Create(statusCode, text, headers);
+}
+
+// Null when `response` can be written, or an error string saying why not.
+// The server answers 500 for a handler result that fails this.
+function HttpServerResponse_Validate(response) {
+    if (!(response instanceof HttpResponse)) {
+        return "handler must return an HttpResponse";
+    }
+    let code = response.statusCode;
+    if (__runtime_value_kind(code) != "integer" || code < 100 || code > 599) {
+        return "status code must be an integer from 100 to 599";
+    }
+    let text = response.statusText;
+    if (text != null) {
+        if (__runtime_value_kind(text) != "string") {
+            return "status text must be a string";
+        }
+        if (_Http_indexOf(text, "\r") >= 0 || _Http_indexOf(text, "\n") >= 0) {
+            return "status text must not contain CR or LF";
+        }
+    }
+    if (response.body != null && __runtime_value_kind(response.body) != "string") {
+        return "body must be a string";
+    }
+    if (response.headers != null && !(response.headers instanceof HttpHeaders)) {
+        return "headers must be an HttpHeaders";
+    }
+    return null;
+}
+
+// True for statuses whose responses carry no body (1xx, 204, 304).
+function _HttpServerResponse_bodyless(code) {
+    return code < 200 || code == 204 || code == 304;
+}
+
+// The HTTP/1.1 message for an already-validated `response`, as one string:
+// status line, headers, blank line, body. `method` is the request's method; a
+// HEAD response keeps the headers (Content-Length of the body a GET would
+// have returned) but sends no body.
+function HttpServerResponse_Serialize(response, method = "GET") {
+    let code = response.statusCode;
+    let text = response.statusText;
+    if (text == null || text == "") {
+        text = HttpStatus_ReasonPhrase(code);
+    }
+    let body = response.body;
+    if (body == null) {
+        body = "";
+    }
+
+    let wire = "HTTP/1.1 " + __int_to_string(code) + " " + text + "\r\n";
+    if (response.headers != null) {
+        let lines = [];
+        response.headers.forEach(function(name, value) {
+            let key = _Http_toLowerAscii(name);
+            if (key != "content-length" && key != "connection" && key != "transfer-encoding") {
+                __runtime_array_push(lines, name + ": " + value + "\r\n");
+            }
+            return null;
+        });
+        let i = 0;
+        while (i < __runtime_array_length(lines)) {
+            wire = wire + lines[i];
+            i = i + 1;
+        }
+    }
+    // 1xx and 204 must not have a Content-Length; 304 may, but this server
+    // never knows the length of the body it is not sending.
+    if (code >= 200 && code != 204 && code != 304) {
+        wire = wire + "Content-Length: " + __int_to_string(__string_length(body)) + "\r\n";
+    }
+    wire = wire + "Connection: close\r\n\r\n";
+    if (!_HttpServerResponse_bodyless(code) && method != "HEAD") {
+        wire = wire + body;
+    }
+    return wire;
+}

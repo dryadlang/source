@@ -1,0 +1,724 @@
+// @auto-test
+// @allow-net
+// HttpServer over 127.0.0.1 with a real client socket. Single-threaded: the
+// client connects and sends first (the kernel buffers both the connection and
+// the bytes), then the server serves it, then the client reads the response to
+// EOF. Every read the test makes has a timeout, so a server bug fails a test
+// instead of hanging it.
+
+import {
+    HttpServer, HttpLimits, HttpLimits_Default, HttpResponse, HttpResponse_Parse, HttpHeaders,
+    HttpServerResponse_Text, HttpServerResponse_Create, TcpClient_Connect
+} from "@std/net";
+import { Buffer_New, Buffer_FromString, Buffer_AsString, Buffer_Slice } from "@std/buffers";
+
+function show(value) {
+    let kind = __runtime_value_kind(value);
+    if (kind == "string") {
+        return "\"" + value + "\"";
+    }
+    if (kind == "integer") {
+        return __int_to_string(value);
+    }
+    if (kind == "boolean") {
+        if (value) {
+            return "true";
+        }
+        return "false";
+    }
+    if (kind == "null") {
+        return "null";
+    }
+    return "<" + kind + ">";
+}
+
+function expectEq(label, actual, expected) {
+    if (actual == expected) {
+        return true;
+    }
+    return label + ": expected " + show(expected) + ", got " + show(actual);
+}
+
+function all(checks) {
+    let i = 0;
+    while (i < __runtime_array_length(checks)) {
+        let outcome = expectEq(checks[i][0], checks[i][1], checks[i][2]);
+        if (outcome != true) {
+            return outcome;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+function repeat(text, count) {
+    let out = "";
+    let piece = text;
+    let k = count;
+    while (k > 0) {
+        if (k % 2 == 1) {
+            out = out + piece;
+        }
+        piece = piece + piece;
+        k = k / 2;
+    }
+    return out;
+}
+
+// A string holding one byte of any value (strings cannot be written with \0).
+function byteString(code) {
+    let handle = __alloc_bytes(1);
+    __buffer_set(handle, 0, code);
+    let text = __bytes_to_string(handle, 0, 1);
+    __free_bytes(handle);
+    return text;
+}
+
+function contains(text, needle) {
+    let n = __string_length(needle);
+    let i = 0;
+    let limit = __string_length(text) - n;
+    let handle = __alloc_bytes(__string_length(text) + 1);
+    __string_to_bytes(text, handle, 0);
+    let found = false;
+    while (i <= limit && !found) {
+        if (__bytes_to_string(handle, i, n) == needle) {
+            found = true;
+        }
+        i = i + 1;
+    }
+    __free_bytes(handle);
+    return found;
+}
+
+// Small limits, so the boundaries are cheap: line 64, 3 headers, 60 header
+// bytes, 30-byte values, 16-byte bodies, 300 ms waits.
+function smallLimits() {
+    let limits = new HttpLimits();
+    limits.maxRequestLineLength = 64;
+    limits.maxHeaderCount = 3;
+    limits.maxHeaderBytes = 60;
+    limits.maxHeaderValueLength = 30;
+    limits.maxBodyBytes = 16;
+    limits.timeoutMs = 300;
+    limits.requestTimeoutMs = 2000;
+    return limits;
+}
+
+// A started server on a free port, or an error string.
+function startServer(limits = null) {
+    let server = new HttpServer("127.0.0.1", 0, limits);
+    let err = server.start();
+    if (err != null) {
+        return err;
+    }
+    return server;
+}
+
+// A connected client that has sent `raw` (nothing, if raw is "").
+function openClient(server, raw) {
+    let client = TcpClient_Connect("127.0.0.1", server.port);
+    client.setTimeouts(3000, 3000);
+    if (raw != "") {
+        client.send(Buffer_FromString(raw), 0, __string_length(raw));
+    }
+    return client;
+}
+
+// Reads until the server closes the connection (or a read fails).
+function readAll(client) {
+    let buf = Buffer_New(4096);
+    let text = "";
+    let going = true;
+    while (going) {
+        let n = client.receive(buf, 0, 4096);
+        if (__runtime_value_kind(n) != "integer" || n <= 0) {
+            going = false;
+        } else {
+            text = text + Buffer_AsString(Buffer_Slice(buf, 0, n));
+        }
+    }
+    return text;
+}
+
+// One whole exchange: connect, send `raw`, serve it, read the response.
+function exchange(server, handler, raw) {
+    let client = openClient(server, raw);
+    let err = server.acceptOne(handler);
+    let text = readAll(client);
+    client.close();
+    if (err != null) {
+        return "ACCEPT ERROR: " + show(err);
+    }
+    return text;
+}
+
+// The status code of a response string, or 0 if it does not parse.
+function statusOf(text) {
+    let response = HttpResponse_Parse(text);
+    if (response instanceof HttpResponse) {
+        return response.statusCode;
+    }
+    return 0;
+}
+
+function bodyOf(text) {
+    let response = HttpResponse_Parse(text);
+    if (response instanceof HttpResponse) {
+        return response.body;
+    }
+    return "unparsable: " + show(text);
+}
+
+// Answers 200 "ok:<path>"; remembers how many requests reached it.
+class Counting {
+    constructor() {
+        this.calls = 0;
+    }
+
+    handle(request) {
+        this.calls = this.calls + 1;
+        if (request.path == "/error") {
+            return "database exploded: secret detail";
+        }
+        if (request.path == "/weird") {
+            return 42;
+        }
+        if (request.path == "/nothing") {
+            return null;
+        }
+        if (request.path == "/badstatus") {
+            return new HttpResponse(99, "", new HttpHeaders(), "");
+        }
+        return HttpServerResponse_Text(200, "ok:" + request.path + "?" + request.query + "|" + request.body);
+    }
+}
+
+function handlerFor(counter) {
+    return function(request) {
+        return counter.handle(request);
+    };
+}
+
+function good(path = "/") {
+    return "GET " + path + " HTTP/1.1\r\nHost: h\r\n\r\n";
+}
+
+// ---------------------------------------------------------------- the basics
+
+function test_a_get_gets_a_correct_200_response() {
+    let server = startServer();
+    if (__runtime_value_kind(server) == "string") {
+        return server;
+    }
+    let counter = new Counting();
+    let text = exchange(server, handlerFor(counter), "GET /hello?name=dryad HTTP/1.1\r\nHost: localhost\r\nAccept: */*\r\n\r\n");
+    server.stop();
+    let response = HttpResponse_Parse(text);
+    if (!(response instanceof HttpResponse)) {
+        return "unparsable response: " + show(text);
+    }
+    let expectedBody = "ok:/hello?name=dryad|";
+    return all([
+        ["starts with the status line", contains(text, "HTTP/1.1 200 OK\r\n"), true],
+        ["status", response.statusCode, 200],
+        ["phrase", response.statusText, "OK"],
+        ["content type", response.headers.get("Content-Type"), "text/plain; charset=utf-8"],
+        ["content length", response.headers.get("Content-Length"), __int_to_string(__string_length(expectedBody))],
+        ["connection", response.headers.get("Connection"), "close"],
+        ["body", response.body, expectedBody],
+        ["handler ran once", counter.calls, 1]
+    ]);
+}
+
+function test_a_post_body_reaches_the_handler() {
+    let server = startServer();
+    if (__runtime_value_kind(server) == "string") {
+        return server;
+    }
+    let counter = new Counting();
+    let raw = "POST /submit HTTP/1.1\r\nHost: h\r\nContent-Length: 11\r\n\r\nhello=world";
+    let text = exchange(server, handlerFor(counter), raw);
+    server.stop();
+    return all([
+        ["status", statusOf(text), 200],
+        ["body", bodyOf(text), "ok:/submit?|hello=world"]
+    ]);
+}
+
+function test_a_head_request_gets_the_headers_but_no_body() {
+    let server = startServer();
+    if (__runtime_value_kind(server) == "string") {
+        return server;
+    }
+    let counter = new Counting();
+    let text = exchange(server, handlerFor(counter), "HEAD /x HTTP/1.1\r\nHost: h\r\n\r\n");
+    server.stop();
+    let response = HttpResponse_Parse(text);
+    return all([
+        ["status", statusOf(text), 200],
+        ["length of the body a GET would get", response.headers.get("Content-Length"), "7"],
+        ["no body", response.body, ""]
+    ]);
+}
+
+function test_expect_continue_is_answered_before_the_body_is_read() {
+    let server = startServer();
+    if (__runtime_value_kind(server) == "string") {
+        return server;
+    }
+    let counter = new Counting();
+    let raw = "POST /big HTTP/1.1\r\nHost: h\r\nExpect: 100-continue\r\nContent-Length: 4\r\n\r\ndata";
+    let text = exchange(server, handlerFor(counter), raw);
+    server.stop();
+    return all([
+        ["interim first", contains(text, "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n"), true],
+        ["body", contains(text, "ok:/big?|data"), true]
+    ]);
+}
+
+function test_a_large_response_is_written_in_full() {
+    let server = startServer();
+    if (__runtime_value_kind(server) == "string") {
+        return server;
+    }
+    let big = repeat("0123456789", 10000);
+    let text = exchange(server, function(request) { return HttpServerResponse_Text(200, big); }, good());
+    server.stop();
+    // Compared as one string: the exact bytes, framing included.
+    let expected = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\n"
+        + "Content-Length: 100000\r\nConnection: close\r\n\r\n" + big;
+    return all([
+        ["length", __string_length(text), __string_length(expected)],
+        ["bytes", text == expected, true]
+    ]);
+}
+
+function test_port_zero_picks_a_port_and_start_is_idempotent() {
+    let server = startServer();
+    if (__runtime_value_kind(server) == "string") {
+        return server;
+    }
+    let port = server.port;
+    let again = server.start();
+    let samePort = server.port;
+    server.stop();
+    return all([
+        ["a real port", port > 0, true],
+        ["start again", again, null],
+        ["same port", samePort, port],
+        ["stopped", server.isListening, false]
+    ]);
+}
+
+function test_accepting_after_stop_is_an_error_value() {
+    let server = startServer();
+    server.stop();
+    let counter = new Counting();
+    return all([
+        ["acceptOne", __runtime_value_kind(server.acceptOne(handlerFor(counter))), "string"],
+        ["serve", __runtime_value_kind(server.serve(handlerFor(counter))), "string"]
+    ]);
+}
+
+// ----------------------------------------- limits: at the limit, over, recover
+
+// Sends `atLimit` (must be served 200), then `over` (must be answered
+// `overStatus`, with the handler never running), then a plain request (must be
+// served 200 again: the rejection cost the server nothing).
+function limitCase(limits, atLimit, over, overStatus) {
+    let server = startServer(limits);
+    if (__runtime_value_kind(server) == "string") {
+        return server;
+    }
+    let counter = new Counting();
+    let handler = handlerFor(counter);
+    let first = exchange(server, handler, atLimit);
+    let callsAfterFirst = counter.calls;
+    let second = exchange(server, handler, over);
+    let callsAfterSecond = counter.calls;
+    let third = exchange(server, handler, good("/again"));
+    server.stop();
+    return all([
+        ["at the limit is served", statusOf(first), 200],
+        ["handler ran for it", callsAfterFirst, 1],
+        ["over the limit is rejected", statusOf(second), overStatus],
+        ["handler did not run for it", callsAfterSecond, 1],
+        ["the next request is served", statusOf(third), 200],
+        ["with its own body", bodyOf(third), "ok:/again?|"],
+        ["handler ran for the next one", counter.calls, 2]
+    ]);
+}
+
+function test_request_line_at_the_limit_then_one_byte_over_then_recovery() {
+    // "GET " + target + " HTTP/1.1" = 13 + target; limit 64.
+    let atLimit = "GET /" + repeat("a", 64 - 13 - 1) + " HTTP/1.1\r\nHost: h\r\n\r\n";
+    let over = "GET /" + repeat("a", 64 - 13) + " HTTP/1.1\r\nHost: h\r\n\r\n";
+    return limitCase(smallLimits(), atLimit, over, 414);
+}
+
+function test_header_count_at_the_limit_then_over_then_recovery() {
+    let atLimit = "GET / HTTP/1.1\r\nHost: h\r\nA: 1\r\nB: 2\r\n\r\n";
+    let over = "GET / HTTP/1.1\r\nHost: h\r\nA: 1\r\nB: 2\r\nC: 3\r\n\r\n";
+    return limitCase(smallLimits(), atLimit, over, 431);
+}
+
+function test_header_value_at_the_limit_then_over_then_recovery() {
+    let atLimit = "GET / HTTP/1.1\r\nHost: h\r\nX: " + repeat("v", 30) + "\r\n\r\n";
+    let over = "GET / HTTP/1.1\r\nHost: h\r\nX: " + repeat("v", 31) + "\r\n\r\n";
+    let limits = smallLimits();
+    limits.maxHeaderBytes = 1000;
+    return limitCase(limits, atLimit, over, 431);
+}
+
+function test_total_header_bytes_at_the_limit_then_over_then_recovery() {
+    // Host(4)+1 = 5, X-A(3)+26 = 29, X-B(3)+23 = 26: exactly 60.
+    let atLimit = "GET / HTTP/1.1\r\nHost: h\r\nX-A: " + repeat("a", 26) + "\r\nX-B: " + repeat("b", 23) + "\r\n\r\n";
+    let over = "GET / HTTP/1.1\r\nHost: h\r\nX-A: " + repeat("a", 26) + "\r\nX-B: " + repeat("b", 24) + "\r\n\r\n";
+    return limitCase(smallLimits(), atLimit, over, 431);
+}
+
+function test_body_at_the_cap_then_over_then_recovery() {
+    let atLimit = "POST /p HTTP/1.1\r\nHost: h\r\nContent-Length: 16\r\n\r\n" + repeat("b", 16);
+    let over = "POST /p HTTP/1.1\r\nHost: h\r\nContent-Length: 17\r\n\r\n" + repeat("b", 17);
+    return limitCase(smallLimits(), atLimit, over, 413);
+}
+
+function test_an_oversized_body_is_rejected_without_being_read() {
+    let server = startServer(smallLimits());
+    if (__runtime_value_kind(server) == "string") {
+        return server;
+    }
+    let counter = new Counting();
+    // Declares a 50 MB body and sends none of it. A server that tried to read
+    // it would wait out the timeout and answer 408; the answer is a 413 at once.
+    let raw = "POST /upload HTTP/1.1\r\nHost: h\r\nContent-Length: 50000000\r\n\r\n";
+    let started = __clock_gettime();
+    let text = exchange(server, handlerFor(counter), raw);
+    let took = __clock_gettime() - started;
+    server.stop();
+    return all([
+        ["status", statusOf(text), 413],
+        ["handler did not run", counter.calls, 0],
+        ["well inside the 300 ms read timeout", took < 0.25, true]
+    ]);
+}
+
+function test_an_oversized_body_that_is_being_sent_still_gets_its_413() {
+    let server = startServer(smallLimits());
+    if (__runtime_value_kind(server) == "string") {
+        return server;
+    }
+    let counter = new Counting();
+    // 60000 bytes follow the head. The server stops after the head, rejects,
+    // then drains what is left, so closing does not reset the connection and
+    // the response is intact.
+    let raw = "POST /upload HTTP/1.1\r\nHost: h\r\nContent-Length: 60000\r\n\r\n" + repeat("x", 60000);
+    let text = exchange(server, handlerFor(counter), raw);
+    server.stop();
+    return all([
+        ["status", statusOf(text), 413],
+        ["handler did not run", counter.calls, 0]
+    ]);
+}
+
+// ----------------------------------------------------------------- malformed
+
+function test_malformed_requests_get_an_error_response_and_no_crash() {
+    let server = startServer(smallLimits());
+    if (__runtime_value_kind(server) == "string") {
+        return server;
+    }
+    let counter = new Counting();
+    let handler = handlerFor(counter);
+    let cases = [
+        ["garbage", "garbage\r\n\r\n", 400],
+        ["no version", "GET /\r\n\r\n", 400],
+        ["wrong number of parts", "GET / HTTP/1.1 extra\r\nHost: h\r\n\r\n", 400],
+        ["method only", "GET\r\n\r\n", 400],
+        ["lowercase method", "get / HTTP/1.1\r\nHost: h\r\n\r\n", 400],
+        ["no colon in a header", "GET / HTTP/1.1\r\nHost: h\r\nbroken\r\n\r\n", 400],
+        ["no host", "GET / HTTP/1.1\r\n\r\n", 400],
+        ["bare LF", "GET / HTTP/1.1\nHost: h\n\n", 400],
+        ["http/2", "GET / HTTP/2.0\r\nHost: h\r\n\r\n", 505],
+        ["chunked", "POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", 501],
+        ["bad length", "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: ten\r\n\r\n", 400]
+    ];
+    let i = 0;
+    while (i < __runtime_array_length(cases)) {
+        let text = exchange(server, handler, cases[i][1]);
+        let r = expectEq(cases[i][0], statusOf(text), cases[i][2]);
+        if (r != true) {
+            server.stop();
+            return r;
+        }
+        i = i + 1;
+    }
+    let after = exchange(server, handler, good("/still-up"));
+    server.stop();
+    return all([
+        ["handler never ran for any of them", counter.calls, 1],
+        ["server is still serving", statusOf(after), 200]
+    ]);
+}
+
+function test_an_error_response_explains_itself_and_closes() {
+    let server = startServer(smallLimits());
+    if (__runtime_value_kind(server) == "string") {
+        return server;
+    }
+    let counter = new Counting();
+    let text = exchange(server, handlerFor(counter), "GET /\r\n\r\n");
+    server.stop();
+    let response = HttpResponse_Parse(text);
+    return all([
+        ["status line", contains(text, "HTTP/1.1 400 Bad Request\r\n"), true],
+        ["closes", response.headers.get("Connection"), "close"],
+        ["reason in the body", contains(response.body, "Malformed request line"), true],
+        ["length matches", response.headers.get("Content-Length"), __int_to_string(__string_length(response.body))]
+    ]);
+}
+
+// ------------------------------------------------------------ handler failures
+
+function test_a_handler_error_value_is_a_500_and_the_server_keeps_going() {
+    let server = startServer();
+    if (__runtime_value_kind(server) == "string") {
+        return server;
+    }
+    let counter = new Counting();
+    let handler = handlerFor(counter);
+    let failed = exchange(server, handler, good("/error"));
+    let next = exchange(server, handler, good("/fine"));
+    server.stop();
+    return all([
+        ["status", statusOf(failed), 500],
+        ["detail is not leaked to the client", contains(failed, "secret detail"), false],
+        ["generic body", contains(failed, "Internal Server Error"), true],
+        ["next request", statusOf(next), 200],
+        ["next body", bodyOf(next), "ok:/fine?|"]
+    ]);
+}
+
+function test_a_handler_result_that_is_not_a_response_is_a_500() {
+    let server = startServer();
+    if (__runtime_value_kind(server) == "string") {
+        return server;
+    }
+    let counter = new Counting();
+    let handler = handlerFor(counter);
+    let number = exchange(server, handler, good("/weird"));
+    let nothing = exchange(server, handler, good("/nothing"));
+    let badStatus = exchange(server, handler, good("/badstatus"));
+    let next = exchange(server, handler, good("/fine"));
+    server.stop();
+    return all([
+        ["a number", statusOf(number), 500],
+        ["null", statusOf(nothing), 500],
+        ["an invalid status code", statusOf(badStatus), 500],
+        ["next request", statusOf(next), 200]
+    ]);
+}
+
+// ------------------------------------------------- slow, silent, vanishing peers
+
+function test_a_silent_connection_is_dropped_after_the_timeout() {
+    let server = startServer(smallLimits());
+    if (__runtime_value_kind(server) == "string") {
+        return server;
+    }
+    let counter = new Counting();
+    let started = __clock_gettime();
+    let text = exchange(server, handlerFor(counter), "");
+    let took = __clock_gettime() - started;
+    let next = exchange(server, handlerFor(counter), good());
+    server.stop();
+    return all([
+        ["no response for a peer that said nothing", text, ""],
+        ["waited about the timeout, not forever", took > 0.2 && took < 3.0, true],
+        ["handler did not run", counter.calls, 1],
+        ["next request", statusOf(next), 200]
+    ]);
+}
+
+function test_a_stalled_half_request_gets_408() {
+    let server = startServer(smallLimits());
+    if (__runtime_value_kind(server) == "string") {
+        return server;
+    }
+    let counter = new Counting();
+    let text = exchange(server, handlerFor(counter), "GET / HTTP/1.1\r\nHost: h\r\n");
+    let next = exchange(server, handlerFor(counter), good());
+    server.stop();
+    return all([
+        ["status", statusOf(text), 408],
+        ["handler did not run", counter.calls, 1],
+        ["next request", statusOf(next), 200]
+    ]);
+}
+
+function test_a_peer_that_vanishes_mid_request_does_not_affect_the_server() {
+    let server = startServer(smallLimits());
+    if (__runtime_value_kind(server) == "string") {
+        return server;
+    }
+    let counter = new Counting();
+    let handler = handlerFor(counter);
+
+    let partial = openClient(server, "GET /half HTTP/1.1\r\nHo");
+    partial.close();
+    let r1 = server.acceptOne(handler);
+
+    let nothing = openClient(server, "");
+    nothing.close();
+    let r2 = server.acceptOne(handler);
+
+    let body = openClient(server, "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 10\r\n\r\nabc");
+    body.close();
+    let r3 = server.acceptOne(handler);
+
+    let next = exchange(server, handler, good());
+    server.stop();
+    return all([
+        ["partial head", r1, null],
+        ["connect and close", r2, null],
+        ["partial body", r3, null],
+        ["handler never ran for them", counter.calls, 1],
+        ["next request", statusOf(next), 200]
+    ]);
+}
+
+function test_a_peer_that_hangs_up_before_the_response_does_not_affect_the_server() {
+    let server = startServer();
+    if (__runtime_value_kind(server) == "string") {
+        return server;
+    }
+    let counter = new Counting();
+    let handler = handlerFor(counter);
+    let rude = openClient(server, good("/gone"));
+    rude.close();
+    let r = server.acceptOne(handler);
+    let next = exchange(server, handler, good());
+    server.stop();
+    return all([
+        ["served without error", r, null],
+        ["next request", statusOf(next), 200]
+    ]);
+}
+
+// -------------------------------------------------------- serve() and stop()
+
+function test_serve_runs_until_the_requested_number_of_connections() {
+    let server = startServer();
+    if (__runtime_value_kind(server) == "string") {
+        return server;
+    }
+    let counter = new Counting();
+    let clients = [openClient(server, good("/1")), openClient(server, good("/2")), openClient(server, good("/3"))];
+    let result = server.serve(handlerFor(counter), 3);
+    let bodies = [];
+    let i = 0;
+    while (i < 3) {
+        __runtime_array_push(bodies, bodyOf(readAll(clients[i])));
+        clients[i].close();
+        i = i + 1;
+    }
+    let stillListening = server.isListening;
+    server.stop();
+    return all([
+        ["serve returned normally", result, null],
+        ["handled three", counter.calls, 3],
+        ["first", bodies[0], "ok:/1?|"],
+        ["second", bodies[1], "ok:/2?|"],
+        ["third", bodies[2], "ok:/3?|"],
+        ["still listening afterwards", stillListening, true]
+    ]);
+}
+
+function test_serve_returns_after_a_handler_stops_the_server() {
+    let server = startServer();
+    if (__runtime_value_kind(server) == "string") {
+        return server;
+    }
+    let seen = [0];
+    let handler = function(request) {
+        seen[0] = seen[0] + 1;
+        if (request.path == "/stop") {
+            server.stop();
+        }
+        return HttpServerResponse_Text(200, "bye");
+    };
+    let a = openClient(server, good("/a"));
+    let b = openClient(server, good("/stop"));
+    let c = openClient(server, good("/never"));
+    let result = server.serve(handler);
+    let answerA = statusOf(readAll(a));
+    let answerB = statusOf(readAll(b));
+    a.close();
+    b.close();
+    c.close();
+    return all([
+        ["serve returned normally", result, null],
+        ["stopped", server.isListening, false],
+        ["served up to the stop", seen[0], 2],
+        ["first answered", answerA, 200],
+        ["the stopping request was still answered", answerB, 200]
+    ]);
+}
+
+// ------------------------------------------------- the one-bad-request property
+
+function test_one_bad_request_cannot_affect_another() {
+    // A good request, then one bad connection of every kind, then a good
+    // request again: the last must be served exactly like the first, and the
+    // handler must have run only for the requests that were valid.
+    let server = startServer(smallLimits());
+    if (__runtime_value_kind(server) == "string") {
+        return server;
+    }
+    let counter = new Counting();
+
+    let inputs = [
+        ["first good", good("/first"), 200],
+        ["request line over the limit", "GET /" + repeat("a", 64) + " HTTP/1.1\r\nHost: h\r\n\r\n", 414],
+        ["too many headers", "GET / HTTP/1.1\r\nHost: h\r\nA: 1\r\nB: 2\r\nC: 3\r\n\r\n", 431],
+        ["header value too long", "GET / HTTP/1.1\r\nHost: h\r\nX: " + repeat("v", 31) + "\r\n\r\n", 431],
+        ["header bytes over the total", "GET / HTTP/1.1\r\nHost: h\r\nX-A: " + repeat("a", 26) + "\r\nX-B: " + repeat("b", 24) + "\r\n\r\n", 431],
+        ["body over the cap", "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 17\r\n\r\n", 413],
+        ["garbage", byteString(1) + byteString(2) + "garbage\r\n\r\n", 400],
+        ["no version", "GET /\r\n\r\n", 400],
+        ["wrong number of parts", "GET / HTTP/1.1 x\r\nHost: h\r\n\r\n", 400],
+        ["header without a colon", "GET / HTTP/1.1\r\nHost: h\r\nnope\r\n\r\n", 400],
+        ["unsupported version", "GET / HTTP/3.0\r\nHost: h\r\n\r\n", 505],
+        ["handler error value", good("/error"), 500],
+        ["handler non-response", good("/weird"), 500],
+        ["silent peer", "", 0],
+        ["stalled half request", "GET / HTTP/1.1\r\nHost: h\r\n", 408],
+        ["last good", good("/last"), 200]
+    ];
+
+    // Everything is connected and sent before the server serves any of it.
+    let clients = [];
+    let i = 0;
+    while (i < __runtime_array_length(inputs)) {
+        __runtime_array_push(clients, openClient(server, inputs[i][1]));
+        i = i + 1;
+    }
+    let result = server.serve(handlerFor(counter), __runtime_array_length(inputs));
+
+    let outcomes = [["serve returned normally", result, null]];
+    i = 0;
+    while (i < __runtime_array_length(inputs)) {
+        let text = readAll(clients[i]);
+        clients[i].close();
+        __runtime_array_push(outcomes, [inputs[i][0], statusOf(text), inputs[i][2]]);
+        if (inputs[i][0] == "last good") {
+            __runtime_array_push(outcomes, ["last good body", bodyOf(text), "ok:/last?|"]);
+        }
+        i = i + 1;
+    }
+    server.stop();
+    // valid requests: first good, /error, /weird, last good
+    __runtime_array_push(outcomes, ["handler ran only for valid requests", counter.calls, 4]);
+    return all(outcomes);
+}
